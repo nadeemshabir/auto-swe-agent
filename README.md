@@ -117,8 +117,10 @@ so you can follow a run live at `GET /runs/{id}/steps`.
   <tr>
     <td width="50%" valign="top">
       <h4>Understands the codebase</h4>
-      Every function, class and import is parsed with tree-sitter and embedded
-      locally, so the agents retrieve the code that matters instead of guessing.
+      Localization layered by trust: exact locations parsed from the issue's
+      traceback, a PageRank-ranked structural repo map, grep, and local
+      semantic search — so it still finds the right code when nothing in the
+      repo is named helpfully.
     </td>
     <td width="50%" valign="top">
       <h4>Three agents, three jobs</h4>
@@ -371,6 +373,7 @@ Full roadmap, with the measurements behind its ordering:
 | [deployment.md](docs/deployment.md) | Running it on a server |
 | [future-goals.md](docs/future-goals.md) | The roadmap |
 | [audit-2026-12.md](docs/audit-2026-12.md) | Full engineering audit: security findings and fixes, Devin comparison, eval design, prioritized roadmap |
+| [master-plan.md](docs/master-plan.md) | **The consolidated plan**: the retrieval redesign and its evidence, what's done, the experiments to run, and everything that remains in priority order |
 
 ---
 

@@ -57,12 +57,21 @@ CACHE_DIR  = Path(os.getenv('EMBEDDING_CACHE_DIR', str(BASE_DIR / '.embedding_ca
 PY_LANGUAGE = Language(tree_sitter_python.language())
 PY_PARSER   = Parser(PY_LANGUAGE)
 
-EMBED_MODEL_NAME = 'all-MiniLM-L6-v2'   # max sequence length ~256 tokens
+# The embedder is configurable (audit follow-up, master-plan §2): MiniLM is a
+# general *text* model; code-trained embedders (e.g. 'nomic-ai/nomic-embed-code',
+# 'voyageai' via API, 'Salesforce/SFR-Embedding-Code-400M_R') measure better on
+# code-retrieval benchmarks like CoIR. The cache key includes the model name
+# (see chunk_hash), so switching models can never serve stale vectors — but
+# note every published embedder still degrades on meaningless identifiers,
+# which is why the repo map and search_code exist alongside this.
+EMBED_MODEL_NAME = os.getenv('EMBED_MODEL', 'all-MiniLM-L6-v2')
+# max sequence length of the default model ~256 tokens; override alongside
+# EMBED_MODEL when the chosen model reads longer inputs.
 
 # The embedder silently truncates anything longer than this; chunks past the
 # limit are searchable only by their first ~256 tokens (future-goals.md §2.3).
 # Used to flag oversized chunks at index time so the failure stops being silent.
-EMBED_TOKEN_LIMIT = 256
+EMBED_TOKEN_LIMIT = int(os.getenv('EMBED_TOKEN_LIMIT', '256'))
 
 # Optional relevance floor (future-goals.md §2.4): with no floor, retrieve()
 # always returns k chunks even when nothing is relevant, and the junk is packed

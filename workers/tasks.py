@@ -520,16 +520,45 @@ def run_issue(
                 except Exception:
                     pass
 
-        # ── 4. Index the codebase ────────────────────────────────────────
+        # ── 4. Build code context: locations, map, semantic index ────────
+        # Three signals, by trust (docs/master-plan.md §2):
+        #   1. KNOWN LOCATIONS — exact file:line parsed from the issue
+        #      (tracebacks, named identifiers). Deterministic.
+        #   2. REPO MAP — files ranked by structural importance (defs/refs +
+        #      personalized PageRank). Works whatever the code is named.
+        #   3. Semantic index — similarity search, now a *helper* rather than
+        #      the backbone: an indexing failure degrades the run (the agents
+        #      still have 1+2 and search_code) instead of killing it. The old
+        #      behaviour ended the run as index_error, which made the least
+        #      trustworthy signal the only load-bearing one.
+        known_locations = ""
+        repo_map = ""
+        try:
+            from agent.localize import extract_locations
+            known_locations = extract_locations(issue.to_task(), workspace)
+            if known_locations:
+                log.info("[%s] issue carries exact locations:\n%s",
+                         run_id_str, known_locations)
+        except Exception as e:
+            log.warning("[%s] localization failed (non-fatal): %s", run_id_str, e)
+
+        try:
+            from agent.repomap import build_repo_map
+            repo_map = build_repo_map(
+                workspace, mention_text=issue.to_task(),
+                token_budget=int(os.getenv("REPO_MAP_TOKENS", "1500")),
+            )
+        except Exception as e:
+            log.warning("[%s] repo map failed (non-fatal): %s", run_id_str, e)
+
         log.info("[%s] indexing codebase for semantic search", run_id_str)
         try:
             from agent import retrieval
             retrieval.index_repo(str(workspace))
         except Exception as e:
-            result["status"] = "index_error"
-            result["error"] = f"indexing failed: {e}"
-            log.error("[%s] %s", run_id_str, result["error"])
-            return result
+            log.warning("[%s] semantic indexing failed (non-fatal — agents "
+                        "fall back to the repo map and search_code): %s",
+                        run_id_str, e)
 
         # ── 4b. Baseline test run ─────────────────────────────────────────
         # The suite's state BEFORE the agent touches anything. Verification
@@ -560,6 +589,8 @@ def run_issue(
                 workspace,
                 budget=budget,
                 on_model_switch=_announce_model_switch,
+                repo_map=repo_map,
+                known_locations=known_locations,
             )
             _persist_agent_step(db_session, run_id, _global_step_n, "planner",
                                 plan.to_dict(), planner_usage)
@@ -640,7 +671,8 @@ def run_issue(
                 budget=budget,      # shared with Planner + Reviewer (F4)
                 on_model_switch=_announce_model_switch,
             )
-            agent_result: RunResult = agent.run_with_plan(issue.to_task(), plan)
+            agent_result: RunResult = agent.run_with_plan(
+                issue.to_task(), plan, repo_map=repo_map)
         except (ProviderError, ValueError) as e:
             result["status"] = "provider_error"
             result["error"] = f"agent setup/run failed: {e}"

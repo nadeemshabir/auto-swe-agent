@@ -66,9 +66,16 @@ You are an expert software engineer analyzing a GitHub issue.
 Your job is to produce a structured analysis and repair plan. You will NOT
 write any code — a separate Coder agent will execute your plan.
 
-You will receive:
+You will receive some or all of:
 1. The issue title, body, and labels
-2. Relevant code snippets retrieved from the repository
+2. KNOWN LOCATIONS — exact file:line references extracted mechanically from
+   the issue (tracebacks, named identifiers). These are facts, not guesses:
+   prefer them over everything else when naming files_to_touch.
+3. A REPOSITORY MAP — the repo's files ranked by structural importance to
+   this issue, with their definition signatures. Use it to understand layout
+   and to pick files even when nothing in the code is named helpfully.
+4. Relevant code snippets retrieved by semantic search. Useful leads, but
+   similarity can be wrong — trust locations and structure over similarity.
 
 Respond with ONLY a JSON object in this exact format (no extra text):
 {
@@ -175,6 +182,8 @@ def run_planner(
     budget=None,
     fallback_provider=None,
     on_model_switch=None,
+    repo_map: str = "",
+    known_locations: str = "",
 ) -> tuple[PlannerOutput, Usage]:
     """Run the Planner agent.
 
@@ -206,6 +215,14 @@ def run_planner(
     on_model_switch : callable, optional
         Called as (agent_name, old_model, new_model, reason) when the Planner
         falls back, so the caller can make the degradation visible.
+    repo_map : str, optional
+        Ranked structural map from agent.repomap.build_repo_map. Supplied by
+        the orchestrator (built once, shared with the Coder). Structure-based,
+        so it keeps working when the repo's names are meaningless — the case
+        where semantic retrieval degrades (docs/master-plan.md §2).
+    known_locations : str, optional
+        Exact file:line block from agent.localize.extract_locations. The
+        strongest signal there is; shown to the model first.
 
     Returns
     -------
@@ -222,10 +239,16 @@ def run_planner(
                                           k=retrieval_k,
                                           token_budget=retrieval_budget)
 
-    # Build the user message.
+    # Build the user message. Order is deliberate — exact locations first,
+    # structure second, similarity last — matching how much each signal can
+    # be trusted (and models weigh earlier context more).
     parts = [issue_text]
+    if known_locations:
+        parts.append(f"\n\n{known_locations}")
+    if repo_map:
+        parts.append(f"\n\n--- REPOSITORY MAP (ranked by structural relevance) ---\n{repo_map}")
     if code_context:
-        parts.append(f"\n\n--- RELEVANT CODE FROM THE REPOSITORY ---\n{code_context}")
+        parts.append(f"\n\n--- RELEVANT CODE FROM THE REPOSITORY (semantic search) ---\n{code_context}")
     user_text = "\n".join(parts)
 
     total_usage = Usage()

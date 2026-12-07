@@ -1005,7 +1005,7 @@ class ReActAgent:
 
     # ── multi-agent: plan-aware run ───────────────────────────────────────────
 
-    def run_with_plan(self, task: str, plan) -> RunResult:
+    def run_with_plan(self, task: str, plan, repo_map: str = "") -> RunResult:
         """Run the Coder agent with a structured Planner output as context.
 
         The plan is injected into the task string as structured context so the
@@ -1018,18 +1018,23 @@ class ReActAgent:
             The original task string (e.g. from Issue.to_task()).
         plan : PlannerOutput
             The Planner agent's structured analysis.
+        repo_map : str, optional
+            Ranked structural map (agent.repomap). Included once in the task
+            so the Coder starts with the repo's layout instead of discovering
+            it one list_dir at a time — and still has it when names are
+            unhelpful and retrieve_context misleads.
 
         Returns
         -------
         RunResult
             Same as run() — status, final_text, steps, budget.
         """
-        enhanced = self._build_planned_task(task, plan)
+        enhanced = self._build_planned_task(task, plan, repo_map=repo_map)
         self._files_to_touch = getattr(plan, 'files_to_touch', None)
         return self.run(enhanced)
 
     @staticmethod
-    def _build_planned_task(task: str, plan) -> str:
+    def _build_planned_task(task: str, plan, repo_map: str = "") -> str:
         """Prepend the Planner's structured context to the raw task string.
 
         The resulting prompt tells the Coder what to fix, which files to touch,
@@ -1074,6 +1079,16 @@ class ReActAgent:
 
         parts.extend([
             f"Risk notes: {getattr(plan, 'risk_notes', '')}",
+        ])
+
+        if repo_map:
+            parts.extend([
+                "",
+                "=== REPOSITORY MAP (files ranked by structural relevance) ===",
+                repo_map,
+            ])
+
+        parts.extend([
             "",
             "=== ORIGINAL ISSUE ===",
             task,
