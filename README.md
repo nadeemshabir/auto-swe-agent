@@ -333,7 +333,7 @@ docs/       design docs for every component
 
 ```bash
 pip install -r requirements.txt
-python -m pytest tests/ -v        # 96 tests, no API key needed
+python -m pytest tests/ -v        # 145 tests, no API key needed
 ```
 
 > **Security note:** with `USE_SANDBOX=false` (the default) the target repo's
@@ -373,6 +373,7 @@ Full roadmap, with the measurements behind its ordering:
 | [deployment.md](docs/deployment.md) | Running it on a server |
 | [future-goals.md](docs/future-goals.md) | The roadmap |
 | [audit-2026-12.md](docs/audit-2026-12.md) | Full engineering audit: security findings and fixes, Devin comparison, eval design, prioritized roadmap |
+| [embeddings.md](docs/embeddings.md) | Which embedding model to use and why, with the experiment that settles it |
 | [master-plan.md](docs/master-plan.md) | **The consolidated plan**: the retrieval redesign and its evidence, what's done, the experiments to run, and everything that remains in priority order |
 
 ---

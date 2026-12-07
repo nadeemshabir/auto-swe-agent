@@ -162,6 +162,25 @@ def count_tokens(text: str) -> int:
 # — walk + parse
 # ───────────────────────────────────────────────────────────────────────────
 
+# Junk folders never worth indexing, shared by walk_py_files and
+# walk_source_files. Module-level so both walkers skip exactly the same
+# set — a divergence here would silently index a virtualenv.
+SKIP_NAMES = {
+    # Virtual environments — all common naming conventions
+    '.venv', 'venv', 'env', '.env', 'virtualenv', '.virtualenv',
+    # Python build / distribution artifacts
+    '__pycache__', 'dist', 'build', '.eggs', 'eggs',
+    # VCS metadata
+    '.git', '.hg', '.svn',
+    # Common tool caches
+    '.mypy_cache', '.pytest_cache', '.ruff_cache', '.tox', 'htmlcov',
+    # JS / frontend (repos may have both Python and JS)
+    'node_modules',
+    # This project's own data directories
+    '.chroma', '.embedding_cache',
+}
+
+
 def walk_py_files(root: str):
     """Yield paths of every .py file under `root`, skipping junk folders.
 
@@ -173,21 +192,6 @@ def walk_py_files(root: str):
        `.venv2`, `py312`). This catches custom-named venvs that the static
        list cannot anticipate.
     """
-    # Well-known junk folder names to always skip
-    SKIP_NAMES = {
-        # Virtual environments — all common naming conventions
-        '.venv', 'venv', 'env', '.env', 'virtualenv', '.virtualenv',
-        # Python build / distribution artifacts
-        '__pycache__', 'dist', 'build', '.eggs', 'eggs',
-        # VCS metadata
-        '.git', '.hg', '.svn',
-        # Common tool caches
-        '.mypy_cache', '.pytest_cache', '.ruff_cache', '.tox', 'htmlcov',
-        # JS / frontend (repos may have both Python and JS)
-        'node_modules',
-        # This project's own data directories
-        '.chroma', '.embedding_cache',
-    }
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
             d for d in dirnames
@@ -198,6 +202,34 @@ def walk_py_files(root: str):
         ]
         for fname in filenames:
             if fname.endswith('.py'):
+                yield os.path.join(dirpath, fname)
+
+
+def walk_source_files(root: str):
+    """Yield every source file under `root` that can be chunked: .py plus any
+    extension `agent.languages` has a pinned grammar for (JS/TS, Go, Java,
+    Rust, C/C++, Ruby …).
+
+    Same two-layer junk-folder skipping as walk_py_files. Falls back to
+    Python-only when no extra grammars are installed, so a slim install keeps
+    working exactly as before (master-plan §5, multi-language).
+    """
+    try:
+        from agent.languages import supported_extensions
+        extra = supported_extensions()
+    except Exception as e:                       # pragma: no cover
+        log.debug("multi-language support unavailable: %s", e)
+        extra = set()
+
+    wanted = {'.py'} | extra
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in SKIP_NAMES
+            and not os.path.exists(os.path.join(dirpath, d, 'pyvenv.cfg'))
+        ]
+        for fname in sorted(filenames):
+            if os.path.splitext(fname)[1].lower() in wanted:
                 yield os.path.join(dirpath, fname)
 
 
@@ -223,6 +255,26 @@ def _node_name(node) -> str | None:
 
 
 def parse_file(path: str) -> list[dict]:
+    """Parse a source file into semantic chunks.
+
+    Dispatches by extension: .py goes through the dedicated Python path below
+    (decorator unwrapping, class-header extraction, grouped constants), and
+    every other supported extension goes to `agent.languages`, which emits the
+    identical chunk schema from a declarative tree-sitter registry. Files in
+    unsupported languages yield [] (master-plan §5, multi-language).
+    """
+    if not path.endswith('.py'):
+        try:
+            from agent import languages
+            chunks = languages.parse_file(path)
+        except Exception as e:
+            log.debug("multi-language parse unavailable for %s: %s", path, e)
+            return []
+        return chunks if chunks is not None else []
+    return _parse_python_file(path)
+
+
+def _parse_python_file(path: str) -> list[dict]:
     """Parse a Python file into semantic chunks.
 
     Emits one chunk per top-level function, one per class method
@@ -516,9 +568,21 @@ def index_file(fpath: str, root: str) -> int:
     cheap no-op. Raises on parse/embed/Chroma failure; callers treat that as
     best-effort."""
     fpath = os.path.abspath(fpath)
-    if not fpath.endswith('.py'):
+    if not _is_indexable(fpath):
         return 0
     return _index_one_file(get_collection(), fpath, root)
+
+
+def _is_indexable(fpath: str) -> bool:
+    """True when this file's language can be chunked (Python always; others
+    when their grammar package is installed)."""
+    if fpath.endswith('.py'):
+        return True
+    try:
+        from agent.languages import supported_extensions
+        return os.path.splitext(fpath)[1].lower() in supported_extensions()
+    except Exception:
+        return False
 
 
 def index_repo(root: str):
@@ -531,9 +595,16 @@ def index_repo(root: str):
     n_errors = 0
     collection = get_collection()
 
-    all_files = list(walk_py_files(root))
+    all_files = list(walk_source_files(root))
     n_files = len(all_files)
-    log.info("Found %d Python file(s) to index under %s", n_files, root)
+    by_ext: dict[str, int] = {}
+    for f in all_files:
+        ext = os.path.splitext(f)[1].lower()
+        by_ext[ext] = by_ext.get(ext, 0) + 1
+    breakdown = ", ".join(f"{n}{ext}" for ext, n in
+                          sorted(by_ext.items(), key=lambda kv: -kv[1]))
+    log.info("Found %d source file(s) to index under %s (%s)",
+             n_files, root, breakdown or "none")
 
     for file_idx, fpath in enumerate(all_files, start=1):
         # Normalize to an absolute path. Chunk IDs and the delete-by-file

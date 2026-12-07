@@ -16,6 +16,18 @@
 # --- Week 1: codebase understanding ---
 tree-sitter==0.26.0
 tree-sitter-python==0.25.0
+# Optional grammars for multi-language chunking (agent/languages.py). Each is
+# a self-contained pinned wheel — remove any you don't need and that language
+# is simply skipped; Python indexing is unaffected. Deliberately NOT
+# tree-sitter-language-pack 2.x, which downloads grammars at runtime.
+tree-sitter-javascript==0.25.0
+tree-sitter-typescript==0.23.2
+tree-sitter-go==0.25.0
+tree-sitter-java==0.23.5
+tree-sitter-rust==0.24.2
+tree-sitter-c==0.24.2
+tree-sitter-cpp==0.23.4
+tree-sitter-ruby==0.23.1
 sentence-transformers==5.6.0   # local embeddings — no API cost, no network
 chromadb==1.5.9
 

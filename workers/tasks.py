@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import sys
 import uuid
@@ -242,6 +243,68 @@ def _sync_budget(result: dict, budget) -> None:
 MAX_REVIEW_ROUNDS = int(os.getenv("MAX_REVIEW_ROUNDS", "2"))
 
 
+_PYTEST_COUNT_RE = re.compile(
+    r"(?:^|\s)(\d+)\s+(passed|failed|error|errors|skipped|xfailed|xpassed)\b")
+
+
+def _count_tests(pytest_output: str) -> int | None:
+    """Total tests pytest accounted for in a run, from its summary line.
+
+    Sums every outcome ("3 passed, 1 failed" → 4), because the number that
+    matters for concern auditing is how many test cases EXIST, not how many
+    are green. Returns None when no summary is parseable (timeout, crash,
+    collection error) — the caller must treat that as "unknown", never as
+    zero, or a broken run would masquerade as "no tests added".
+    """
+    if not pytest_output:
+        return None
+    matches = _PYTEST_COUNT_RE.findall(pytest_output)
+    if not matches:
+        return None
+    return sum(int(n) for n, _ in matches)
+
+
+def _audit_concerns(review, tests_before: int | None,
+                    tests_after: int | None) -> dict:
+    """Check mechanically whether the Reviewer's testable concerns produced
+    tests, and classify the outcome.
+
+    This closes the gap where a concern was 'addressed' by assertion only: the
+    Reviewer flags an unhandled edge case, the Coder says it handled it, the
+    suite passes — but the suite never gained a case for it, so nothing was
+    verified (master-plan §6). Comparing the suite's test count across the
+    review round is deterministic, cheap, and needs no extra model call.
+
+    It proves that tests were ADDED, not that they cover the specific concern
+    — that would need each new test run against the pre-fix code. Wording in
+    the PR is kept accordingly modest.
+
+    verdict:
+      not_applicable  — no testable concerns were raised
+      unknown         — test counts unavailable (timeout/crash): cannot judge
+      tests_added     — the suite grew; concerns plausibly covered
+      no_tests_added  — testable concerns raised and the suite did NOT grow
+    """
+    testable = list(getattr(review, "testable_concerns", []) or [])
+    if not testable:
+        verdict = "not_applicable"
+    elif tests_before is None or tests_after is None:
+        verdict = "unknown"
+    elif tests_after > tests_before:
+        verdict = "tests_added"
+    else:
+        verdict = "no_tests_added"
+    return {
+        "verdict": verdict,
+        "testable_concerns": testable,
+        "tests_before": tests_before,
+        "tests_after": tests_after,
+        "tests_delta": (tests_after - tests_before
+                        if tests_before is not None and tests_after is not None
+                        else None),
+    }
+
+
 def _run_verification(workspace, sandbox, baseline_exit: int | None) -> dict:
     """Run the suite independently and interpret the result against baseline.
 
@@ -267,7 +330,8 @@ def _run_verification(workspace, sandbox, baseline_exit: int | None) -> dict:
         verdict = "failed_preexisting"
     else:
         verdict = "failed"
-    return {"exit_code": exit_code, "output": output, "verdict": verdict}
+    return {"exit_code": exit_code, "output": output, "verdict": verdict,
+            "test_count": _count_tests(output)}
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -729,6 +793,12 @@ def run_issue(
                     f"exit {verification['exit_code']}]\n{verification['output']}"
                 )
 
+            # Test-count bookkeeping for the concern audit: how many test
+            # cases existed when the Reviewer raised its concerns, versus
+            # after the Coder's feedback round.
+            concern_audit: dict | None = None
+            tests_at_review = (verification or {}).get("test_count")
+
             for review_round in range(MAX_REVIEW_ROUNDS):
                 log.info("[%s] running Reviewer (round %d/%d)",
                          run_id_str, review_round + 1, MAX_REVIEW_ROUNDS)
@@ -807,6 +877,15 @@ def run_issue(
                             f"[independent verification: {verification['verdict']}, "
                             f"exit {verification['exit_code']}]\n{verification['output']}"
                         )
+                        # Did the testable concerns actually produce tests?
+                        concern_audit = _audit_concerns(
+                            last_review, tests_at_review,
+                            verification.get("test_count"))
+                        log.info("[%s] concern audit: %s (tests %s → %s)",
+                                 run_id_str, concern_audit["verdict"],
+                                 concern_audit["tests_before"],
+                                 concern_audit["tests_after"])
+                        tests_at_review = verification.get("test_count")
                 else:
                     log.warning(
                         "[%s] max review rounds reached with outstanding concerns — "
@@ -840,10 +919,49 @@ def run_issue(
                         f"*(confidence: {last_review.confidence})*"
                     )
                     if last_review.concerns:
-                        concerns_str = "\n".join(
-                            f"- {c}" for c in last_review.concerns
+                        # Label honestly. These are the concerns from the FINAL
+                        # review round; nothing here proves any of them was
+                        # fixed, so the old "Concerns addressed" heading was a
+                        # claim the system never checked (master-plan §6). Each
+                        # concern is now marked with what IS known about it.
+                        testable = set(last_review.testable_concerns or [])
+                        audited = (concern_audit or {}).get("verdict")
+                        lines_out = []
+                        for c in last_review.concerns:
+                            if c in testable:
+                                if audited == "tests_added":
+                                    tag = " — _test coverage was added this round_"
+                                elif audited == "no_tests_added":
+                                    tag = " — ❗_no test was added for this_"
+                                else:
+                                    tag = " — _test coverage unverified_"
+                            else:
+                                tag = " — _not verifiable by test_"
+                            lines_out.append(f"- {c}{tag}")
+                        heading = ("Concerns raised by the reviewer"
+                                   if not last_review.approved
+                                   else "Concerns noted (reviewer approved)")
+                        reviewer_section += (
+                            f"\n\n**{heading}:**\n" + "\n".join(lines_out))
+
+                    if concern_audit and concern_audit["verdict"] == "no_tests_added":
+                        n = len(concern_audit["testable_concerns"])
+                        reviewer_section += (
+                            f"\n\n> ❗ **{n} concern(s) should have gained a regression "
+                            f"test and the suite did not grow** "
+                            f"({concern_audit['tests_before']} → "
+                            f"{concern_audit['tests_after']} tests). The fix may be "
+                            f"correct, but nothing here demonstrates it. Please check "
+                            f"these cases by hand."
                         )
-                        reviewer_section += f"\n\n**Concerns addressed:**\n{concerns_str}"
+                    elif concern_audit and concern_audit["verdict"] == "tests_added":
+                        reviewer_section += (
+                            f"\n\n> ✅ Test count grew {concern_audit['tests_before']} → "
+                            f"{concern_audit['tests_after']} while addressing the "
+                            f"reviewer's testable concerns. (Confirms tests were added, "
+                            f"not that they cover every concern.)"
+                        )
+
                     if not last_review.approved:
                         reviewer_section += "\n\n> ⚠️ Reviewer still had concerns — human review recommended."
 
@@ -1026,7 +1144,10 @@ def run_issue(
                             "verdict": verification["verdict"],
                             "exit_code": verification["exit_code"],
                             "baseline_exit": baseline_exit,
+                            "test_count": verification.get("test_count"),
                         }
+                    if 'concern_audit' in dir() and concern_audit is not None:
+                        _ev["concern_audit"] = concern_audit
                     run_db.test_evidence = _ev
                 db_session.commit()
             except Exception as e:

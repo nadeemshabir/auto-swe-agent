@@ -93,6 +93,39 @@ tool, now with the experiment to prove it (E3 below).
 - Semantic indexing failure is now non-fatal (`index_error` no longer ends a
   run); embedder swappable via `EMBED_MODEL` + `EMBED_TOKEN_LIMIT`.
 
+### Phase C — concern verification + multi-language (done, tested)
+**The gap:** the Reviewer would name an edge case, the Coder would claim it was
+handled, the suite would pass — and the PR printed *"Concerns addressed"*
+although nothing had checked that a test for that case existed. The system's
+only deterministic oracle was never pointed at the Reviewer's findings.
+
+- `ReviewerOutput.testable_concerns` — the Reviewer must now split concerns
+  into those a regression test could settle and those it could not.
+- Testable concerns become a hard demand in the feedback task
+  (`[TEST REQUIRED]` + an explicit mandate to add a failing-then-passing test).
+- `_count_tests()` parses pytest's summary; `_audit_concerns()` compares the
+  suite's size across the review round → `tests_added` / `no_tests_added` /
+  `unknown` / `not_applicable`. No extra model call.
+- The PR body no longer claims anything it did not check: every concern is
+  labelled *test coverage added* / *no test was added for this* / *not
+  verifiable by test*, and a missing regression test gets a ❗ callout.
+  `"Concerns addressed"` is gone and a test forbids its return.
+- **Limit, stated plainly:** this proves tests were *added*, not that they
+  cover the specific concern. Proving that needs each new test run against the
+  pre-fix code (Red→Green per concern) — listed as N6.
+
+**Multi-language chunking** (`agent/languages.py`): a declarative tree-sitter
+registry — each language declares which node types are functions, classes,
+imports and constants; one generic walker emits the existing chunk schema.
+JavaScript, TypeScript, TSX, Go, Java, Rust, C, C++, Ruby. Pinned per-language
+wheels (not `tree-sitter-language-pack` 2.x, which downloads grammars at
+runtime — wrong for a worker container). Every grammar is optional: a missing
+package disables that language only, and Python is untouched. `parse_file`
+dispatches by extension; `walk_source_files` replaces `walk_py_files` in
+`index_repo`.
+*Known limit:* `agent/repomap.py` is still Python-only (it uses `ast`).
+Extending it to the tree-sitter registry is N7.
+
 ### Phase B — measurement of the naming question (done, tested)
 - `eval/cases/pagination-obfuscated/` — identical bug to
   `pagination-offbyone`, meaningless names (`zq1`, `zq2`), issue text that
@@ -100,7 +133,7 @@ tool, now with the experiment to prove it (E3 below).
   map surfaces the right file with zero naming signal, a structure-guided
   scripted agent resolves it, a lying agent is still caught.
 
-Test suite: 59 (baseline) → 96 (audit) → **114 passing**. Nothing weakened.
+Test suite: 59 (baseline) → 96 (audit) → 114 (redesign) → **145 passing**. Nothing weakened.
 
 ---
 
@@ -116,7 +149,7 @@ twins), then:
 | E2 | Does the Reviewer catch anything? | vs `--no-reviewer` |
 | E3 | **Bad names: how much do we lose?** | full suite on normal vs obfuscated twins |
 | E4 | Do embeddings add anything over map+grep? | vs `--no-retrieval` |
-| E5 | Code-trained embedder worth it? | re-run E4 with `EMBED_MODEL=nomic-ai/CodeRankEmbed` (or similar) |
+| E5 | Code-trained embedder worth it? | re-run E4 with `EMBED_MODEL=jinaai/jina-embeddings-v2-base-code`, `EMBED_TOKEN_LIMIT=8192` — see [embeddings.md](embeddings.md) |
 | E6 | Model routing | per-role `*_MODEL` sweeps; compare cost_per_resolved_usd |
 
 Decision gates: keep embeddings only if E4 shows a resolution-rate gain;
@@ -135,6 +168,8 @@ either way — a measured degradation story is stronger than a hidden one.
 | N3 | **Respond to PR review comments** | `pull_request_review_comment` → same feedback loop as the Reviewer's | 1 day | same as N2 | human-in-the-loop story |
 | N4 | **Context compaction** | summarize/evict old tool results when history nears the model's window; must be provider-aware (messages are vendor-native) | 1–2 days | agent/loop.py, providers | closes the context-exhaustion open item |
 | N5 | **Plan-approval mode** | optional: post plan, act only after a maintainer 👍 / label | ½ day | app, workers | Devin-style interactive planning, cheap |
+| N6 | **Per-concern Red→Green** | run each newly added test against the pre-fix code (stash the source fix, keep the tests) to prove it actually catches the concern | 1 day | workers/tasks.py | upgrades the concern audit from "tests grew" to "this test proves that case" |
+| N7 | **Repo map for all languages** | port `agent/repomap.py` off `ast` onto the `agent/languages.py` registry so non-Python repos get structural ranking too | 1 day | agent/repomap.py, agent/languages.py | currently non-Python repos get chunking but no structural map |
 
 ### Open decisions (yours, documented in audit §2)
 | # | Decision | Options |
@@ -144,10 +179,10 @@ either way — a measured degradation story is stronger than a hidden one.
 
 ### Later (P3 — only with eval evidence or real demand)
 Indentation-tolerant `edit_file` · `run_command` allowlist (linter,
-type-checker) · multi-language repo map + chunking via a tree-sitter language
-registry · reranking stage · chunk-splitting for >256-token defs (or settle it
-via E5) · trace-viewer dashboard over `/runs/{id}/steps` · distributed rate
-limiting.
+type-checker) · reranking stage · chunk-splitting for oversized defs (likely
+moot once E5 settles the long-context embedder) · trace-viewer dashboard over
+`/runs/{id}/steps` · distributed rate limiting · more grammars in the language
+registry (each is ~8 lines + a pinned wheel).
 
 ### Deliberately not doing
 - **BM25/hybrid** — `search_code` covers exact-match more directly; your own

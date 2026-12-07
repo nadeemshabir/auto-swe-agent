@@ -143,7 +143,8 @@ class Harness:
 
     def __call__(self, coder_calls=None, reviewer_verdicts=("approve",),
                  run_id=None, name=None, planner_files=None,
-                 reviewer_unavailable=False, verify_tests=False):
+                 reviewer_unavailable=False, verify_tests=False,
+                 reviewer_testable=False):
         """Run one pipeline.
 
         planner_files        override the plan's files_to_touch (for F12)
@@ -151,6 +152,8 @@ class Harness:
         verify_tests         enable the orchestrator's independent verification
                              gate (runs real pytest twice; off by default so the
                              scripted-Coder tests keep their original semantics)
+        reviewer_testable    mark the Reviewer's concerns as testable, which
+                             triggers the concern audit (test-count delta)
         """
         self._n += 1
         name = name or f"run{self._n}"
@@ -225,9 +228,15 @@ class Harness:
                     review_status="unavailable",
                 ), REVIEWER_USAGE
             verdict = verdicts.pop(0) if verdicts else "approve"
+            concerns = [] if verdict == "approve" else ["handle the empty page case"]
+            # reviewer_testable lets a test exercise the concern-audit path:
+            # a concern marked testable obliges the Coder to add a regression
+            # test, and the orchestrator checks the suite actually grew.
+            testable = list(concerns) if (reviewer_testable and concerns) else []
             return ReviewerOutput(
                 verdict=verdict,
-                concerns=[] if verdict == "approve" else ["handle the empty page case"],
+                concerns=concerns,
+                testable_concerns=testable,
                 confidence="high",
                 summary=f"verdict={verdict}",
             ), REVIEWER_USAGE

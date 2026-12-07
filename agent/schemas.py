@@ -172,6 +172,20 @@ class ReviewerOutput:
     concerns: list[str] = field(default_factory=list)
     """Specific issues found in the diff."""
 
+    testable_concerns: list[str] = field(default_factory=list)
+    """The subset of `concerns` that a regression test could prove fixed —
+    unhandled edge cases, wrong boundary behaviour, missing error handling.
+
+    This split exists because the system had no way to verify that a concern
+    was ever addressed (master-plan §6). The Reviewer says "empty input is not
+    handled"; the Coder replies "handled it"; the suite passes — but the suite
+    contains no test for empty input, so nothing was verified and the PR said
+    "Concerns addressed" anyway. Concerns listed here make a demand the
+    orchestrator can check deterministically: a test must exist that would have
+    failed before the fix. Concerns that cannot be tested (naming, structure,
+    documentation) stay out of this list and are reported honestly as
+    unverified."""
+
     confidence: str = "medium"
     """'high', 'medium', or 'low'."""
 
@@ -205,9 +219,25 @@ class ReviewerOutput:
         review_status = str(data.get("review_status", "reviewed")).strip().lower()
         if review_status not in ("reviewed", "unavailable"):
             review_status = "reviewed"
+        concerns = _ensure_str_list(data.get("concerns"))
+        # Only keep testable_concerns that actually appear in concerns — the
+        # model may paraphrase or invent. Matching is done on normalized text
+        # so minor rewording still links the two lists; anything unmatched is
+        # appended to concerns so no reported issue is silently dropped.
+        testable_raw = _ensure_str_list(data.get("testable_concerns"))
+        normalized = {c.strip().lower(): c for c in concerns}
+        testable: list[str] = []
+        for t in testable_raw:
+            key = t.strip().lower()
+            if key in normalized:
+                testable.append(normalized[key])
+            else:
+                concerns.append(t)
+                testable.append(t)
         return cls(
             verdict=verdict,
-            concerns=_ensure_str_list(data.get("concerns")),
+            concerns=concerns,
+            testable_concerns=testable,
             confidence=confidence,
             summary=str(data.get("summary", "")),
             review_status=review_status,

@@ -77,9 +77,23 @@ Respond with ONLY a JSON object (no extra text, no markdown fences):
 {
   "verdict": "approve" or "request_changes",
   "concerns": ["specific issue 1", "specific issue 2"],
+  "testable_concerns": ["the subset of concerns a test could prove fixed"],
   "confidence": "high" or "medium" or "low",
   "summary": "1-2 sentence overall assessment"
 }
+
+About "testable_concerns" — this field is load-bearing, not decoration.
+Copy into it, VERBATIM, every concern from "concerns" that a regression test
+could demonstrate: unhandled edge cases (empty input, zero, negative, None,
+boundary values), wrong error handling, incorrect behaviour under specific
+inputs. These become a hard requirement on the next round: the Coder is
+required to add a test for each one, and the orchestrator checks mechanically
+that the test count actually grew — a claim of "handled it" with no new test
+is caught and reported in the pull request.
+
+Leave out of "testable_concerns" anything a test cannot settle: naming,
+structure, readability, documentation, or stylistic preference. Those are
+still reported, but as explicitly unverified.
 
 If the fix is correct and complete, verdict should be "approve" with an empty
 concerns list. Be rigorous but not pedantic — don't request changes for style
@@ -318,9 +332,11 @@ def build_feedback_task(
         f"Summary: {review.summary}",
     ]
     if review.concerns:
+        testable = set(review.testable_concerns or [])
         lines.append("Concerns:")
         for i, concern in enumerate(review.concerns, 1):
-            lines.append(f"  {i}. {concern}")
+            marker = "  [TEST REQUIRED]" if concern in testable else ""
+            lines.append(f"  {i}. {concern}{marker}")
 
     if prior_summary:
         lines.extend(["", "=== WHAT YOU DID LAST ROUND ===", prior_summary.strip()])
@@ -335,6 +351,22 @@ def build_feedback_task(
     lines.extend([
         "",
         "Address EACH concern listed above, then run the tests again.",
+    ])
+
+    if review.testable_concerns:
+        lines.extend([
+            "",
+            f"MANDATORY: {len(review.testable_concerns)} concern(s) are marked "
+            "[TEST REQUIRED]. For each one you must ADD a test case that fails "
+            "against the current behaviour and passes after your fix. Fixing the "
+            "code without adding the test does not count as addressing it — the "
+            "orchestrator runs the suite itself and checks whether the test count "
+            "grew, and reports in the pull request when it did not.",
+            "Add the tests to the existing test file where possible, and run the "
+            "suite with run_tests before you finish.",
+        ])
+
+    lines.extend([
         "Keep the Red→Green evidence headings in your final summary if you have them.",
         "",
         "=== ORIGINAL CONTEXT ===",
