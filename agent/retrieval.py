@@ -59,6 +59,27 @@ PY_PARSER   = Parser(PY_LANGUAGE)
 
 EMBED_MODEL_NAME = 'all-MiniLM-L6-v2'   # max sequence length ~256 tokens
 
+# The embedder silently truncates anything longer than this; chunks past the
+# limit are searchable only by their first ~256 tokens (future-goals.md §2.3).
+# Used to flag oversized chunks at index time so the failure stops being silent.
+EMBED_TOKEN_LIMIT = 256
+
+# Optional relevance floor (future-goals.md §2.4): with no floor, retrieve()
+# always returns k chunks even when nothing is relevant, and the junk is packed
+# into the prompt indistinguishably from a real hit. Set RETRIEVAL_MAX_DISTANCE
+# to drop hits beyond that distance, making "nothing matched" expressible.
+# Unset by default: the right cutoff depends on the corpus, so calibrate it
+# with eval/probe_retrieval_naming.py before turning it on.
+def _max_distance_from_env() -> float | None:
+    raw = os.getenv('RETRIEVAL_MAX_DISTANCE', '').strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        log.warning("ignoring invalid RETRIEVAL_MAX_DISTANCE=%r", raw)
+        return None
+
 _EMB_MODEL = None
 def get_embedder():
     """Load the embedding model on first call, reuse afterwards."""
@@ -200,6 +221,13 @@ def parse_file(path: str) -> list[dict]:
     docstring, excluding method bodies so it stays under the embedder's
     token limit), and one per import statement. Decorated defs/classes are
     unwrapped so their decorators are included but the kind/name is correct.
+
+    Top-level assignments (config constants, lookup tables, compiled regexes,
+    registries) are emitted as 'constants' chunks, with CONSECUTIVE assignments
+    grouped into one chunk so the index is not flooded with one-liners. They
+    were previously not indexed at all, which made every module-level constant
+    invisible to search (future-goals.md §2.2 — the one measured exact-name
+    MISS, `MAX_REVIEW_ROUNDS`, was this).
     """
     try:
         with open(path, 'rb') as f:
@@ -214,11 +242,61 @@ def parse_file(path: str) -> list[dict]:
 
     chunks = []
 
+    # Accumulator for a run of consecutive top-level assignments: grouped into
+    # one 'constants' chunk per contiguous block (§2.2).
+    const_nodes: list = []
+    const_names: list[str] = []
+
+    def _flush_constants():
+        if not const_nodes:
+            return
+        first, last = const_nodes[0], const_nodes[-1]
+        code = source[first.start_byte:last.end_byte].decode('utf-8', 'replace')
+        names = [n for n in const_names if n]
+        chunks.append({
+            'kind':       'constants',
+            'name':       ', '.join(names[:8]) or '(module constants)',
+            'code':       code,
+            'start_line': first.start_point[0] + 1,
+            'end_line':   last.end_point[0] + 1,
+            'file':       path,
+        })
+        const_nodes.clear()
+        const_names.clear()
+
+    def _assignment_name(expr_node) -> str | None:
+        """LHS name of a top-level assignment inside an expression_statement,
+        or None if this statement is not an assignment (bare call, docstring)."""
+        for child in expr_node.children:
+            if child.type in ('assignment', 'augmented_assignment'):
+                left = child.child_by_field_name('left')
+                if left is not None:
+                    try:
+                        return left.text.decode()[:80]
+                    except (UnicodeDecodeError, AttributeError):
+                        return None
+        return None
+
     for node in tree.root_node.children:
         real = _unwrap(node)
 
         if real is None:
+            _flush_constants()
             continue
+
+        # Top-level assignment → accumulate into the current constants block.
+        if node.type == 'expression_statement':
+            name = _assignment_name(node)
+            if name is not None:
+                const_nodes.append(node)
+                const_names.append(name)
+            else:
+                _flush_constants()
+            continue
+
+        # Any other statement breaks a run of consecutive constants.
+        if node.type not in ('comment',):
+            _flush_constants()
 
         if real.type == 'function_definition':
             name = _node_name(real)
@@ -289,6 +367,7 @@ def parse_file(path: str) -> list[dict]:
                 'file':       path,
             })
 
+    _flush_constants()   # a file may end mid-run
     return chunks
 
 
@@ -371,6 +450,68 @@ def drop_repo(root: str) -> bool:
         return False
 
 
+def _index_one_file(collection, fpath: str, root: str) -> int:
+    """Parse, embed and upsert one file's chunks. `fpath` must be absolute.
+    Deletes the file's previous chunks first so re-indexing never leaves
+    orphaned duplicates. Returns the number of chunks indexed."""
+    chunks = parse_file(fpath)
+
+    # Always drop stale chunks — even when the file now parses to nothing
+    # (e.g. an edit emptied it), the old chunks must not survive.
+    collection.delete(where={'file': fpath})
+    if not chunks:
+        log.info("  → no chunks extracted, skipping")
+        return 0
+
+    # Flag chunks past the embedder's sequence limit: they are embedded on
+    # their first ~EMBED_TOKEN_LIMIT tokens only, so their tail is invisible
+    # to search. The flag makes the failure visible at index time and
+    # queryable later (future-goals.md §2.3).
+    oversized = [c['name'] for c in chunks
+                 if count_tokens(c['code']) > EMBED_TOKEN_LIMIT]
+    if oversized:
+        log.warning(
+            "  %d chunk(s) exceed the embedder's %d-token window and "
+            "will be only partially searchable: %s",
+            len(oversized), EMBED_TOKEN_LIMIT,
+            ', '.join(oversized[:5]) + ('…' if len(oversized) > 5 else ''),
+        )
+
+    vectors = embed_many([c['code'] for c in chunks])
+    ids = [f"{c['file']}:{c['start_line']}-{c['end_line']}:{c['kind']}" for c in chunks]
+
+    collection.upsert(
+        ids        = ids,
+        embeddings = vectors,
+        documents  = [c['code'] for c in chunks],
+        metadatas  = [{
+            'file':       c['file'],
+            'kind':       c['kind'],
+            'name':       c['name'],
+            'start_line': c['start_line'],
+            'end_line':   c['end_line'],
+            'repo':       os.path.abspath(root),
+            'truncated_embed': count_tokens(c['code']) > EMBED_TOKEN_LIMIT,
+        } for c in chunks],
+    )
+    return len(chunks)
+
+
+def index_file(fpath: str, root: str) -> int:
+    """(Re-)index a single file under `root`. Returns chunks indexed.
+
+    Called by the Coder's edit_file tool after a successful edit, so the
+    vector index tracks the working tree instead of the clone-time snapshot —
+    without this, a run that creates or rewrites files retrieves stale code
+    for the rest of the run. Only .py files are indexed; anything else is a
+    cheap no-op. Raises on parse/embed/Chroma failure; callers treat that as
+    best-effort."""
+    fpath = os.path.abspath(fpath)
+    if not fpath.endswith('.py'):
+        return 0
+    return _index_one_file(get_collection(), fpath, root)
+
+
 def index_repo(root: str):
     """Walk repo, parse, embed, store every chunk in ChromaDB.
 
@@ -394,31 +535,7 @@ def index_repo(root: str):
         fpath = os.path.abspath(fpath)
         log.info("[%d/%d] indexing %s", file_idx, n_files, fpath)
         try:
-            chunks = parse_file(fpath)
-            if not chunks:
-                log.info("  → no chunks extracted, skipping")
-                continue
-
-            # drop any stale chunks from a previous index of this file
-            collection.delete(where={'file': fpath})
-
-            vectors = embed_many([c['code'] for c in chunks])
-            ids = [f"{c['file']}:{c['start_line']}-{c['end_line']}:{c['kind']}" for c in chunks]
-
-            collection.upsert(
-                ids        = ids,
-                embeddings = vectors,
-                documents  = [c['code'] for c in chunks],
-                metadatas  = [{
-                    'file':       c['file'],
-                    'kind':       c['kind'],
-                    'name':       c['name'],
-                    'start_line': c['start_line'],
-                    'end_line':   c['end_line'],
-                    'repo':       os.path.abspath(root),
-                } for c in chunks],
-            )
-            n_indexed += len(chunks)
+            n_indexed += _index_one_file(collection, fpath, root)
         except Exception as e:
             # one unindexable file (bad encoding, embed/Chroma hiccup) must not
             # abort the whole repo — log it and keep going
@@ -436,15 +553,52 @@ def index_repo(root: str):
 #  — retrieve top-K relevant chunks for a query
 # ───────────────────────────────────────────────────────────────────────────
 
-def retrieve(query: str, repo: str | None = None, k: int = 5) -> list[dict]:
+def _is_test_chunk(meta: dict) -> bool:
+    """True when the chunk lives in a test file (pytest naming conventions)."""
+    fpath = str((meta or {}).get('file', ''))
+    base = os.path.basename(fpath)
+    parts = fpath.replace('\\', '/').split('/')
+    return (
+        base.startswith('test_') or base.endswith('_test.py')
+        or 'tests' in parts or 'test' in parts
+    )
+
+
+def _deprioritize_tests(hits: list[dict], k: int) -> list[dict]:
+    """Stable-reorder hits so implementation chunks come before test chunks,
+    then cut to k.
+
+    Tests describe behaviour in natural language, so they embed beautifully and
+    crowd out the implementation the agent actually needs to edit — measured:
+    4 of the top 5 hits for a behavioural query were test functions
+    (future-goals.md §2.5). Ranking *within* each group is preserved, so a test
+    chunk still surfaces when little else matches.
+    """
+    impl = [h for h in hits if not _is_test_chunk(h.get('metadata') or {})]
+    tests = [h for h in hits if _is_test_chunk(h.get('metadata') or {})]
+    return (impl + tests)[:k]
+
+
+def retrieve(query: str, repo: str | None = None, k: int = 5,
+             max_distance: float | None = None) -> list[dict]:
     """Return top-K chunks most semantically similar to the query.
-    Returns [] on an empty query or any retrieval failure (logged)."""
+
+    Over-fetches 2k candidates, drops anything past the relevance floor
+    (`max_distance`, default from RETRIEVAL_MAX_DISTANCE; None = no floor),
+    then de-prioritizes test-file chunks so implementation code ranks first.
+    Returns [] on an empty query, when nothing clears the floor, or on any
+    retrieval failure (logged). An empty result is meaningful: it tells the
+    caller "nothing relevant was found" instead of handing back confident junk
+    (future-goals.md §2.4)."""
     if not query or not str(query).strip():
         return []
 
+    if max_distance is None:
+        max_distance = _max_distance_from_env()
+
     try:
         qvec = get_embedder().encode(query).tolist()
-        kwargs = {'query_embeddings': [qvec], 'n_results': k}
+        kwargs = {'query_embeddings': [qvec], 'n_results': max(k * 2, k)}
         if repo:
             kwargs['where'] = {'repo': os.path.abspath(repo)}
         res = get_collection().query(**kwargs)
@@ -460,13 +614,16 @@ def retrieve(query: str, repo: str | None = None, k: int = 5) -> list[dict]:
 
     out = []
     for i in range(len(ids)):
+        dist = dists[i] if i < len(dists) else None
+        if max_distance is not None and dist is not None and dist > max_distance:
+            continue   # relevance floor: junk stops here, not in the prompt
         out.append({
             'id':       ids[i],
             'code':     docs[i]  if i < len(docs)  else '',
             'metadata': metas[i] if i < len(metas) else {},
-            'distance': dists[i] if i < len(dists) else None,   # smaller = more similar
+            'distance': dist,   # smaller = more similar
         })
-    return out
+    return _deprioritize_tests(out, k)
 
 
 # ───────────────────────────────────────────────────────────────────────────

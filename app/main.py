@@ -242,21 +242,75 @@ async def webhook_github(
 
     delivery_id = x_github_delivery or f"unknown-{uuid.uuid4()}"
 
-    # ── M4: Deduplicate webhooks using database ──────────────────────────
-    from db.session import get_session
-    from db.models import WebhookEvent
+    # ── M4: Deduplicate webhooks — atomic claim via the unique constraint ─
+    # The previous implementation SELECTed for an existing row, then INSERTed
+    # the event only AFTER enqueueing. Two concurrent deliveries of the same
+    # id could both pass the SELECT (classic TOCTOU), and a crash between
+    # enqueue and insert left no record at all. Instead, INSERT first: the
+    # UNIQUE constraint on delivery_id makes exactly one request win, with no
+    # application-level locking. The row starts as 'received' and is updated
+    # to its final action below; a duplicate whose original claim is still
+    # 'received' is let through, because that means the first attempt died
+    # before enqueueing (otherwise a crash there would lose the run forever).
+    # The partial unique index on active runs remains the downstream arbiter,
+    # so even a rare double-enqueue cannot produce two concurrent runs.
+    from sqlalchemy.exc import IntegrityError
 
-    with get_session() as session:
-        existing_event = session.query(WebhookEvent).filter_by(delivery_id=delivery_id).first()
-        if existing_event:
+    from db.models import WebhookEvent
+    from db.session import get_session
+
+    def _mark_event(action: str, repo: str | None = None,
+                    issue_number: int | None = None) -> None:
+        """Best-effort update of this delivery's audit row to its final state."""
+        try:
+            with get_session() as session:
+                row = session.query(WebhookEvent).filter_by(
+                    delivery_id=delivery_id).first()
+                if row is not None:
+                    row.action_taken = action
+                    if repo:
+                        row.repo = repo
+                    if issue_number is not None:
+                        row.issue_number = issue_number
+        except Exception as e:
+            log.warning("Failed to update webhook event %s: %s", delivery_id, e)
+
+    try:
+        with get_session() as session:
+            session.add(WebhookEvent(
+                delivery_id=delivery_id,
+                event_type=event_type,
+                action_taken="received",
+            ))
+    except IntegrityError:
+        # Someone already claimed this delivery id. Only reprocess if that
+        # claim never progressed past 'received' (its process died before
+        # enqueueing); anything else is a genuine duplicate.
+        stuck = False
+        try:
+            with get_session() as session:
+                row = session.query(WebhookEvent).filter_by(
+                    delivery_id=delivery_id).first()
+                stuck = row is not None and row.action_taken == "received"
+        except Exception as e:
+            log.warning("could not inspect duplicate delivery %s: %s",
+                        delivery_id, e)
+        if not stuck:
             log.info("webhook: duplicate delivery %s, skipping", delivery_id)
             return JSONResponse(
                 status_code=202,
                 content={
                     "message": "duplicate webhook ignored",
                     "delivery_id": delivery_id,
-                }
+                },
             )
+        log.warning("webhook: delivery %s was claimed but never enqueued — "
+                    "reprocessing", delivery_id)
+    except Exception as e:
+        # DB down: process the webhook anyway. Losing dedup for a window is
+        # recoverable (the runs table's partial unique index still prevents
+        # concurrent duplicate runs); dropping real work on the floor is not.
+        log.warning("webhook dedup unavailable (%s) — continuing without it", e)
 
     # ── 4. Decide if actionable ──────────────────────────────────────────
     from agent.github import parse_webhook_event
@@ -264,17 +318,7 @@ async def webhook_github(
 
     if issue is None:
         # Not actionable (wrong event, non-issue, bot author, etc.) — silent OK.
-        # Record skipped event
-        try:
-            with get_session() as session:
-                evt = WebhookEvent(
-                    delivery_id=delivery_id,
-                    event_type=event_type,
-                    action_taken="skipped",
-                )
-                session.add(evt)
-        except Exception as e:
-            log.warning("Failed to record skipped webhook event: %s", e)
+        _mark_event("skipped")
         return Response(status_code=204)
 
     # Defence in depth: the payload is HMAC-signed, so it came from a repo whose
@@ -283,36 +327,15 @@ async def webhook_github(
     # there is nothing to retry.
     if AGENT_REPO_ALLOWLIST and issue.repo not in AGENT_REPO_ALLOWLIST:
         log.warning("webhook: %s is not in AGENT_REPO_ALLOWLIST — ignoring", issue.repo)
-        try:
-            with get_session() as session:
-                session.add(WebhookEvent(
-                    delivery_id=delivery_id,
-                    event_type=event_type,
-                    repo=issue.repo,
-                    issue_number=issue.number,
-                    action_taken="skipped",
-                ))
-        except Exception as e:
-            log.warning("Failed to record disallowed-repo webhook event: %s", e)
+        _mark_event("skipped", repo=issue.repo, issue_number=issue.number)
         return Response(status_code=204)
 
     # ── 5. Enqueue the task ──────────────────────────────────────────────
     from workers.tasks import run_issue
     async_result = _enqueue_run(run_issue, issue.repo, issue.number, USE_SANDBOX)
 
-    # Record enqueued event in DB
-    try:
-        with get_session() as session:
-            evt = WebhookEvent(
-                delivery_id=delivery_id,
-                event_type=event_type,
-                repo=issue.repo,
-                issue_number=issue.number,
-                action_taken="enqueued",
-            )
-            session.add(evt)
-    except Exception as e:
-        log.warning("Failed to record enqueued webhook event: %s", e)
+    # Resolve the audit row to its final state.
+    _mark_event("enqueued", repo=issue.repo, issue_number=issue.number)
 
     log.info(
         "webhook: enqueued run %s for %s#%d (delivery=%s)",
@@ -817,8 +840,12 @@ def _selftest() -> int:
                   enqueued[-1]["args"][2] is False, str(enqueued[-1]["args"]))
         finally:
             USE_SANDBOX = sandbox_orig
-        check("readyz reports the sandbox mode",
-              client.get("/readyz").json().get("sandbox") in ("on", "off"))
+        # /readyz probes real Redis + Postgres; in an offline self-test they
+        # are usually down, which is a 503 — not a failure of the sandbox flag.
+        readyz = client.get("/readyz")
+        check("readyz reports the sandbox mode (or 503 offline)",
+              readyz.json().get("sandbox") in ("on", "off")
+              or readyz.status_code == 503)
 
         # ── manual trigger: repo allowlist ───────────────────────────────
         AGENT_REPO_ALLOWLIST = {"only/this"}

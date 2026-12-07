@@ -56,6 +56,14 @@ WORKSPACE_ROOT = Path(os.getenv("WORKSPACE_ROOT", "/var/agent/workspaces"))
 COMMENT_ON_START = os.getenv("COMMENT_ON_START", "true").lower() in ("1", "true", "yes")
 MAX_WALLCLOCK_S = int(os.getenv("MAX_WALLCLOCK_S", "1800"))
 
+# Independent verification gate (plan §5 step 8 / goal G8): the orchestrator
+# runs the suite itself — once after the clone (baseline) and once after the
+# Coder (verification) — and compares the two. "The Coder says the tests pass"
+# and "the tests pass" are different facts; this makes the PR carry the second
+# one. Costs up to two extra pytest runs per issue; disable for speed with
+# VERIFY_TESTS=false.
+VERIFY_TESTS = os.getenv("VERIFY_TESTS", "true").lower() in ("1", "true", "yes")
+
 
 # ── database helpers ─────────────────────────────────────────────────────────
 
@@ -232,6 +240,34 @@ def _sync_budget(result: dict, budget) -> None:
 
 
 MAX_REVIEW_ROUNDS = int(os.getenv("MAX_REVIEW_ROUNDS", "2"))
+
+
+def _run_verification(workspace, sandbox, baseline_exit: int | None) -> dict:
+    """Run the suite independently and interpret the result against baseline.
+
+    Returns {"exit_code", "output", "verdict"} with verdict one of:
+      passed               — suite green after the change
+      no_tests             — pytest collected nothing (exit 5)
+      failed_regression    — red now, was green at baseline: the change broke it
+      failed_preexisting   — red now, was already red at baseline
+      failed               — red now, no baseline to compare against
+      error                — the verification run itself could not execute
+    """
+    from agent.loop import run_test_suite
+    exit_code, output = run_test_suite(workspace, sandbox=sandbox)
+    if exit_code == 0:
+        verdict = "passed"
+    elif exit_code == 5:
+        verdict = "no_tests"
+    elif exit_code == -1:
+        verdict = "error"
+    elif baseline_exit == 0:
+        verdict = "failed_regression"
+    elif baseline_exit is not None and baseline_exit > 0:
+        verdict = "failed_preexisting"
+    else:
+        verdict = "failed"
+    return {"exit_code": exit_code, "output": output, "verdict": verdict}
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -495,6 +531,20 @@ def run_issue(
             log.error("[%s] %s", run_id_str, result["error"])
             return result
 
+        # ── 4b. Baseline test run ─────────────────────────────────────────
+        # The suite's state BEFORE the agent touches anything. Verification
+        # after the Coder is only meaningful against this: "exit 1 after" is a
+        # regression if the baseline was green, and pre-existing breakage if
+        # it was already red. Runs host-side (the agent has not edited anything
+        # yet, so this executes exactly the code the maintainer pushed).
+        baseline_exit: int | None = None
+        baseline_output = ""
+        if VERIFY_TESTS:
+            from agent.loop import run_test_suite
+            log.info("[%s] baseline test run", run_id_str)
+            baseline_exit, baseline_output = run_test_suite(workspace)
+            log.info("[%s] baseline suite exit code: %s", run_id_str, baseline_exit)
+
         # ── 5. Planner — structured analysis of the issue ─────────────────
         # MUST run after the clone and the index: the Planner retrieves real
         # code for the issue, so `files_to_touch` is grounded in the repository
@@ -619,14 +669,33 @@ def run_issue(
                 _persist_step(db_session, run_id, _global_step_n, step_data, "coder")
                 _global_step_n += 1
 
+        # ── 8b. Independent verification ──────────────────────────────────
+        # The orchestrator runs the suite itself rather than trusting the
+        # Coder's trace: "completed" only means the model stopped, and
+        # last_test_output may predate its final edit. The verdict is compared
+        # against the baseline from step 4b and shipped in the PR.
+        verification: dict | None = None
+        if VERIFY_TESTS and best_result is not None:
+            log.info("[%s] independent verification run", run_id_str)
+            verification = _run_verification(workspace, sandbox, baseline_exit)
+            log.info("[%s] verification verdict: %s (exit %s)",
+                     run_id_str, verification["verdict"], verification["exit_code"])
+
         # ── 9. Reviewer — fresh-context audit of the diff ────────────────
         last_review = ReviewerOutput(verdict="approve", summary="No review performed.")
         if best_result is not None:
             # Staged diff, so files the Coder CREATED (typically the new test)
             # are visible to the Reviewer (F2), and the real run_tests output
-            # rather than the Coder's prose summary (F11).
+            # rather than the Coder's prose summary (F11). When the independent
+            # verification ran, its output supersedes the Coder's trace — it is
+            # guaranteed to postdate the final edit.
             diff_text = _capture_diff(workspace)
             test_output = agent.last_test_output
+            if verification is not None:
+                test_output = (
+                    f"[independent verification: {verification['verdict']}, "
+                    f"exit {verification['exit_code']}]\n{verification['output']}"
+                )
 
             for review_round in range(MAX_REVIEW_ROUNDS):
                 log.info("[%s] running Reviewer (round %d/%d)",
@@ -699,6 +768,13 @@ def run_issue(
                     # Refresh diff + test output for the next review round.
                     diff_text = _capture_diff(workspace)
                     test_output = agent.last_test_output
+                    if VERIFY_TESTS:
+                        verification = _run_verification(workspace, sandbox,
+                                                         baseline_exit)
+                        test_output = (
+                            f"[independent verification: {verification['verdict']}, "
+                            f"exit {verification['exit_code']}]\n{verification['output']}"
+                        )
                 else:
                     log.warning(
                         "[%s] max review rounds reached with outstanding concerns — "
@@ -749,6 +825,28 @@ def run_issue(
                         f"Planner's `files_to_touch`)*:\n{dev_str}"
                     )
 
+                # Independent verification: the orchestrator's own suite run,
+                # compared against the pre-change baseline. This is evidence
+                # the agent did not write — the Red/Green section below is the
+                # Coder's own account, this one is ground truth.
+                verification_section = ""
+                if verification is not None:
+                    _VERDICT_LINES = {
+                        "passed": "✅ **Test suite PASSES** after this change (independent run by the orchestrator).",
+                        "no_tests": "⚠️ pytest collected **no tests** in this repository — nothing to verify against.",
+                        "failed_regression": "❌ **REGRESSION: the suite was green before this change and is red after it.** Do not merge without investigation.",
+                        "failed_preexisting": "⚠️ The suite fails, but it **already failed before this change** "
+                                              f"(baseline exit {baseline_exit}). Failures are pre-existing.",
+                        "failed": "❌ The suite fails after this change (no baseline available to compare).",
+                        "error": "⚠️ The verification run itself could not execute — treat test claims below as unverified.",
+                    }
+                    verification_section = (
+                        f"## Independent verification\n"
+                        f"{_VERDICT_LINES.get(verification['verdict'], verification['verdict'])}\n\n"
+                        f"<details><summary>verification output (exit {verification['exit_code']})</summary>\n\n"
+                        f"```\n{verification['output'][-2500:]}\n```\n</details>\n\n"
+                    )
+
                 # Test evidence section: show Red/Green if available,
                 # otherwise fall back to the plan's test_strategy text.
                 if test_evidence.get("red") or test_evidence.get("green"):
@@ -767,6 +865,7 @@ def run_issue(
                     f"## Issue\n{plan.understanding or issue.title}\n\n"
                     f"## Root cause\n{plan.root_cause_hypothesis or 'See diff.'}\n\n"
                     f"## Fix\n{best_result.final_text[:1500]}\n\n"
+                    f"{verification_section}"
                     f"{test_section}"
                     f"{reviewer_section}\n\n"
                     f"---\n"
@@ -886,9 +985,17 @@ def run_issue(
                 run_db.error_detail = result.get("error")
                 run_db.final_text = result.get("final_text", "")[:5000]
                 run_db.finished_at = datetime.now(timezone.utc)
-                # Persist test evidence if available.
+                # Persist test evidence if available, with the independent
+                # verification verdict alongside the Coder's own Red/Green.
                 if 'test_evidence' in dir():
-                    run_db.test_evidence = test_evidence
+                    _ev = dict(test_evidence or {})
+                    if 'verification' in dir() and verification is not None:
+                        _ev["verification"] = {
+                            "verdict": verification["verdict"],
+                            "exit_code": verification["exit_code"],
+                            "baseline_exit": baseline_exit,
+                        }
+                    run_db.test_evidence = _ev
                 db_session.commit()
             except Exception as e:
                 log.warning("[%s] final DB update failed: %s", run_id_str, e)

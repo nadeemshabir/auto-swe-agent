@@ -86,9 +86,14 @@ volumes:
     # Without this, every `docker-compose down` would wipe your run history.
   redis_data:
     # Persists Redis data so in-flight tasks survive a Redis restart.
-  agent_workspaces:
-    # Shared volume between the host and worker containers.
-    # Agent clones repos here; bind-mounting gives visibility from the host.
+  # NOTE: workspaces are deliberately NOT a named volume. The sandbox
+  # (agent/sandbox.py) starts SIBLING containers via the host's Docker socket
+  # and bind-mounts `/var/agent/workspaces/<run>/repo` — a path the HOST
+  # daemon resolves on the HOST filesystem. With a named volume that host
+  # path does not exist, so Docker silently creates an empty directory and
+  # the sandbox runs pytest against nothing. The worker therefore uses a
+  # same-path bind mount (see the worker service) so the path means the same
+  # thing on the host and in the container.
 
 
 # ── Network ───────────────────────────────────────────────────────────────────
@@ -219,8 +224,13 @@ services:
       # Mount the Docker socket so the worker can spin up sandbox containers.
       # In production, use a dedicated socket with tighter ACLs.
       - /var/run/docker.sock:/var/run/docker.sock
-      # Shared workspace volume — cloned repos land here.
-      - agent_workspaces:/var/agent/workspaces
+      # Shared workspaces as a SAME-PATH bind mount (host path == container
+      # path). Required for USE_SANDBOX=true: the sandbox container is a
+      # sibling started through the host daemon, so its bind-mount source is
+      # resolved on the host — the path must hold the same files there.
+      # Override the host side with WORKSPACES_HOST_DIR if /var/agent is not
+      # writable on your machine.
+      - ${WORKSPACES_HOST_DIR:-/var/agent/workspaces}:/var/agent/workspaces
     depends_on:
       postgres:
         condition: service_healthy

@@ -143,11 +143,14 @@ class Harness:
 
     def __call__(self, coder_calls=None, reviewer_verdicts=("approve",),
                  run_id=None, name=None, planner_files=None,
-                 reviewer_unavailable=False):
+                 reviewer_unavailable=False, verify_tests=False):
         """Run one pipeline.
 
         planner_files        override the plan's files_to_touch (for F12)
         reviewer_unavailable make the Reviewer report review_status='unavailable' (F15)
+        verify_tests         enable the orchestrator's independent verification
+                             gate (runs real pytest twice; off by default so the
+                             scripted-Coder tests keep their original semantics)
         """
         self._n += 1
         name = name or f"run{self._n}"
@@ -242,6 +245,7 @@ class Harness:
 
         import workers.tasks as wt
         mp.setattr(wt, "WORKSPACE_ROOT", self._tmp / f"{name}-ws")
+        mp.setattr(wt, "VERIFY_TESTS", bool(verify_tests))
 
         # .run() executes the task body synchronously — no broker needed.
         result = wt.run_issue.run("octo/test", 42, False, run_id)

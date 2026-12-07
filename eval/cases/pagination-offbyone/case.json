@@ -1,0 +1,4 @@
+{
+  "issue": "Resolve GitHub issue #1 in repository eval/pagination-offbyone.\n\nTitle: paginate() silently drops the final page when it is not full\n\nIssue description:\npaginate([1,2,3,4,5], 2) returns [[1,2],[3,4]] — the trailing [5] is missing.\nUsers downstream see truncated result sets whenever the item count is not an\nexact multiple of the page size. Please fix paginate() so the last partial\npage is included, and add a regression test.",
+  "expect_files": ["paginator.py"]
+}

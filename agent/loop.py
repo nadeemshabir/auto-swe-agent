@@ -66,6 +66,52 @@ MAX_READ_BYTES        = 200_000   # cap a single read_file
 MAX_TOOL_RESULT_CHARS = 16_000    # cap any tool result before it hits context
 RUN_TESTS_TIMEOUT     = 300       # seconds
 RETRIEVE_TOKEN_BUDGET = 4_000     # context packed per retrieve_context call
+MAX_SEARCH_RESULTS    = 100       # cap search_code hits before truncation
+
+
+# ── secret hygiene for host-side test execution ──────────────────────────────
+# When the sandbox is OFF (the default), `run_tests` executes the target repo's
+# own test code ON THE HOST with subprocess.run — which inherits os.environ,
+# including GITHUB_TOKEN, the LLM API keys, and the database URL. A malicious
+# (or merely curious) test file can read and exfiltrate them, because the host
+# has network access. The sandbox solves this properly (`--network none`, no
+# env); this is the defence for the host path: pass tests a scrubbed copy of
+# the environment instead of the real one.
+#
+# Denylist by exact name AND by substring pattern, because .env files grow:
+# an operator who adds MY_NEW_SERVICE_TOKEN should not need to find this list.
+_SECRET_ENV_EXACT = frozenset({
+    "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+    "GITHUB_WEBHOOK_SECRET", "AGENT_API_TOKEN",
+    "DATABASE_URL", "REDIS_URL",
+})
+_SECRET_ENV_PATTERNS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD",
+                        "CREDENTIAL", "PRIVATE")
+
+# Names that match a pattern but are not secrets and are commonly load-bearing
+# for test runs (e.g. ANSIBLE_SSH_RETRIES would NOT be here; keep this short).
+_SECRET_ENV_ALLOW = frozenset({"PYTHONDONTWRITEBYTECODE", "SSH_AUTH_SOCK"})
+
+
+def _scrubbed_env() -> dict[str, str]:
+    """A copy of os.environ with every secret-looking variable removed.
+
+    Used as the env for host-side test subprocesses, so untrusted repo code
+    never sees the agent's own credentials. PATH, HOME, locale and the rest
+    pass through untouched — tests need those.
+    """
+    out = {}
+    for name, value in os.environ.items():
+        if name in _SECRET_ENV_ALLOW:
+            out[name] = value
+            continue
+        if name in _SECRET_ENV_EXACT:
+            continue
+        upper = name.upper()
+        if any(p in upper for p in _SECRET_ENV_PATTERNS):
+            continue
+        out[name] = value
+    return out
 
 
 # Red/Green evidence headings in the Coder's final summary. Tolerant of the
@@ -98,6 +144,8 @@ correct change, and verifying it with tests.
 
 Tools:
 - retrieve_context: semantic search to locate relevant code. Start here.
+- search_code: exact/regex text search (grep). Use it for identifiers quoted
+  in the issue or a stack trace, config constants, and non-Python files.
 - read_file: read a file's exact contents before editing it.
 - edit_file: make a precise change (exact-string replacement, or create a new
   file by passing an empty old_string).
@@ -295,6 +343,17 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
         new = args.get("new_string", "") or ""
         target = _safe_path(workspace, path)
 
+        def _refresh_index(p: Path) -> None:
+            """Best-effort re-index of an edited file, so retrieve_context
+            tracks the working tree rather than the clone-time snapshot. A
+            failure here must never fail the edit — the edit is already on
+            disk, which is the part that matters."""
+            try:
+                retrieval = _load_retrieval()
+                retrieval.index_file(str(p), str(workspace))
+            except Exception as e:
+                log.debug("post-edit re-index of %s skipped: %s", p, e)
+
         if old == "":                      # create a new file
             if target.exists():
                 raise ToolError(
@@ -306,6 +365,7 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
                 _write_text(target, new)
             except OSError as e:
                 raise ToolError(f"could not create {path}: {e}")
+            _refresh_index(target)
             return f"created {path} ({len(new)} bytes)"
 
         if not target.exists():
@@ -329,6 +389,7 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
             _write_text(target, content.replace(old, new, 1))
         except OSError as e:
             raise ToolError(f"could not write {path}: {e}")
+        _refresh_index(target)
         return f"edited {path} (1 replacement)"
 
     #run tests tool - it runs the tests and returns the output of the tests
@@ -362,9 +423,13 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
 
         cmd = [python, "-m", "pytest", "-q", target_arg]
         try:
+            # env=_scrubbed_env(): the repo's own test code runs here, on the
+            # host, with network access. It must never see GITHUB_TOKEN or the
+            # LLM keys (see _scrubbed_env above; the sandbox path passes no env
+            # at all). This is the single highest-value line in this file.
             proc = subprocess.run(
                 cmd, cwd=str(workspace), capture_output=True, text=True,
-                timeout=RUN_TESTS_TIMEOUT,
+                timeout=RUN_TESTS_TIMEOUT, env=_scrubbed_env(),
             )
         except subprocess.TimeoutExpired:
             raise ToolError(f"tests timed out after {RUN_TESTS_TIMEOUT}s")
@@ -373,6 +438,66 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
         out = _tail((proc.stdout or "") + (proc.stderr or ""), MAX_TOOL_RESULT_CHARS)
         return f"exit code: {proc.returncode}\n{out}"
     
+    # search_code — exact / regex text search across the workspace.
+    #
+    # The cheapest, most reliable tool in any coding agent, and the escape
+    # hatch for exactly the cases where semantic retrieval fails (an exact
+    # identifier from a stack trace, a config constant that was never indexed,
+    # a non-Python file). See docs/future-goals.md §3 — "highest-value loop
+    # change". Pure Python so it needs no grep/rg binary and works identically
+    # on every platform.
+    def search_code(args: dict) -> str:
+        pattern = args.get("pattern")
+        if not pattern or not str(pattern).strip():
+            raise ToolError("pattern is required")
+        try:
+            rx = re.compile(pattern)
+        except re.error as e:
+            raise ToolError(f"invalid regex: {e}")
+
+        root = _safe_path(workspace, args.get("path") or ".")
+        if root.is_file():
+            candidates = [root]
+        elif root.is_dir():
+            skip = {".venv", "venv", "__pycache__", ".git", "node_modules",
+                    ".chroma", ".embedding_cache", ".mypy_cache",
+                    ".pytest_cache", ".tox", "dist", "build", ".eggs"}
+            candidates = []
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in skip]
+                for fname in sorted(filenames):
+                    candidates.append(Path(dirpath) / fname)
+        else:
+            raise ToolError(f"path not found: {args.get('path')}")
+
+        hits: list[str] = []
+        truncated = False
+        for f in candidates:
+            try:
+                if f.stat().st_size > 2_000_000:
+                    continue           # skip huge files (likely data/binaries)
+                text = f.read_bytes().decode("utf-8", "replace")
+            except OSError:
+                continue
+            if "\x00" in text[:1024]:
+                continue               # binary
+            rel = f.relative_to(workspace).as_posix()
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if rx.search(line):
+                    hits.append(f"{rel}:{lineno}: {line.strip()[:200]}")
+                    if len(hits) >= MAX_SEARCH_RESULTS:
+                        truncated = True
+                        break
+            if truncated:
+                break
+
+        if not hits:
+            return "(no matches)"
+        out = "\n".join(hits)
+        if truncated:
+            out += f"\n... [stopped at {MAX_SEARCH_RESULTS} matches — narrow the pattern or path]"
+        return out
+
     #list directory tool - it lists the directory and returns the content of the directory
     # it takes path as argument
     # it returns the content of the directory in the form of string
@@ -445,6 +570,27 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
             ),
             edit_file,
         ),
+        "search_code": (
+            ToolSpec(
+                "search_code",
+                "Search file contents with a regular expression (like grep). "
+                "Returns file:line: matched-line. Use this for exact "
+                "identifiers, error messages from stack traces, config "
+                "constants, and anything in non-Python files — it finds "
+                "literal text that semantic search can miss.",
+                {
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string",
+                                    "description": "Regular expression to search for."},
+                        "path": {"type": "string",
+                                 "description": "Optional file or directory to search (default: whole repo)."},
+                    },
+                    "required": ["pattern"],
+                },
+            ),
+            search_code,
+        ),
         "run_tests": (
             ToolSpec(
                 "run_tests",
@@ -473,6 +619,57 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
             list_dir,
         ),
     }
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Independent test execution (used by the orchestrator's verification gate)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def run_test_suite(workspace: str | Path, sandbox=None,
+                   timeout: int = RUN_TESTS_TIMEOUT) -> tuple[int, str]:
+    """Run the workspace's test suite and return (exit_code, output).
+
+    This is the orchestrator's own, deterministic test run — NOT a tool the
+    model calls. It exists because `RunResult.status == "completed"` only means
+    the model *stopped*; nothing in the loop enforces that it ran the tests
+    after its last edit, or that they passed. The orchestrator calls this
+    before the Planner (baseline) and after the Coder (verification), and
+    compares the two, so a PR can carry evidence the agent did not write
+    (plan2.md goal G8; §5 step 8 of the audit workflow).
+
+    Exit-code conventions follow pytest: 0 = all passed, 5 = no tests
+    collected. A timeout or launch failure returns -1 with the reason in the
+    output. Never raises.
+    """
+    workspace = Path(workspace).resolve()
+
+    if sandbox is not None:
+        try:
+            raw = sandbox.run_tests(None, timeout_s=timeout)
+            # Sandbox output format: "exit code: N\n<output>"
+            first, _, rest = raw.partition("\n")
+            m = re.search(r"exit code:\s*(-?\d+)", first)
+            return (int(m.group(1)) if m else -1, rest)
+        except Exception as e:
+            return (-1, f"sandbox verification failed: {e}")
+
+    ws_python = workspace / '.venv' / 'bin' / 'python'
+    if not ws_python.exists():
+        ws_python = workspace / '.venv' / 'Scripts' / 'python.exe'
+    python = str(ws_python) if ws_python.exists() else sys.executable
+
+    try:
+        proc = subprocess.run(
+            [python, "-m", "pytest", "-q", str(workspace)],
+            cwd=str(workspace), capture_output=True, text=True,
+            timeout=timeout, env=_scrubbed_env(),
+        )
+    except subprocess.TimeoutExpired:
+        return (-1, f"verification run timed out after {timeout}s")
+    except (FileNotFoundError, OSError) as e:
+        return (-1, f"could not launch pytest for verification: {e}")
+    out = _tail((proc.stdout or "") + (proc.stderr or ""), MAX_TOOL_RESULT_CHARS)
+    return (proc.returncode, out)
 
 
 # ═════════════════════════════════════════════════════════════════════════════

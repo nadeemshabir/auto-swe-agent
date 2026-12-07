@@ -162,6 +162,20 @@ so you can follow a run live at `GET /runs/{id}/steps`.
       container. <a href="#the-sandbox">More below.</a>
     </td>
   </tr>
+  <tr>
+    <td valign="top">
+      <h4>Independent verification</h4>
+      The orchestrator runs the suite itself — before planning (baseline) and
+      after coding — and the PR reports <i>passed / regression / pre-existing
+      failure</i>. The agent's claims are never the evidence.
+    </td>
+    <td valign="top">
+      <h4>Measured, not vibes</h4>
+      An eval harness (<code>eval/harness.py</code>) scores runs against hidden
+      tests the agent never sees, tracking resolution rate, false completions,
+      and cost per resolved issue — with planner/reviewer/retrieval ablations.
+    </td>
+  </tr>
 </table>
 
 ---
@@ -317,8 +331,15 @@ docs/       design docs for every component
 
 ```bash
 pip install -r requirements.txt
-python -m pytest tests/ -v        # 59 tests, no API key needed
+python -m pytest tests/ -v        # 96 tests, no API key needed
 ```
+
+> **Security note:** with `USE_SANDBOX=false` (the default) the target repo's
+> tests execute on the worker. Their environment is scrubbed of all secrets,
+> but they still have network access — and the compose worker mounts the
+> Docker socket for the sandbox. Point the default setup only at repos you
+> trust; turn the sandbox on for anything else. Details and the full threat
+> model: [docs/audit-2026-12.md](docs/audit-2026-12.md).
 
 ---
 
@@ -349,6 +370,7 @@ Full roadmap, with the measurements behind its ordering:
 | [llm-provider-abstraction.md](docs/llm-provider-abstraction.md) | Pluggable Claude/Gemini providers |
 | [deployment.md](docs/deployment.md) | Running it on a server |
 | [future-goals.md](docs/future-goals.md) | The roadmap |
+| [audit-2026-12.md](docs/audit-2026-12.md) | Full engineering audit: security findings and fixes, Devin comparison, eval design, prioritized roadmap |
 
 ---
 
