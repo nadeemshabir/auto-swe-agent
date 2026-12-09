@@ -177,14 +177,17 @@ class ReviewerOutput:
     unhandled edge cases, wrong boundary behaviour, missing error handling.
 
     This split exists because the system had no way to verify that a concern
-    was ever addressed (master-plan §6). The Reviewer says "empty input is not
-    handled"; the Coder replies "handled it"; the suite passes — but the suite
-    contains no test for empty input, so nothing was verified and the PR said
-    "Concerns addressed" anyway. Concerns listed here make a demand the
-    orchestrator can check deterministically: a test must exist that would have
-    failed before the fix. Concerns that cannot be tested (naming, structure,
-    documentation) stay out of this list and are reported honestly as
-    unverified."""
+    was ever addressed. The Reviewer says "empty input is not handled"; the
+    Coder replies "handled it"; the suite passes — but the suite contains no
+    test for empty input, so nothing was verified and the PR said "Concerns
+    addressed" anyway. Concerns listed here are marked [TEST REQUIRED] in the
+    Coder's feedback task (agent/reviewer.py:build_feedback_task), which
+    demands a test that fails before the fix and passes after it; with
+    VERIFY_TESTS on, the orchestrator then checks deterministically whether
+    the suite grew (workers/tasks.py:_audit_concerns) — proof that tests were
+    added, not that each one covers its concern. Concerns that cannot be
+    tested (naming, structure, documentation) stay out of this list and are
+    reported honestly as unverified."""
 
     confidence: str = "medium"
     """'high', 'medium', or 'low'."""
@@ -194,12 +197,24 @@ class ReviewerOutput:
 
     review_status: str = "reviewed"
     """'reviewed' if a model actually judged the diff, 'unavailable' if the
-    review could not be performed (provider error, unparseable output).
+    review could not be performed (provider error, unparseable output, or a
+    run budget already spent — see `budget_exhausted`).
 
     The Reviewer deliberately fails OPEN — a broken reviewer must never block a
     PR — but that means `verdict` reads 'approve' on every degraded path. Without
-    this field an unreviewed PR is indistinguishable from an approved one, which
-    is exactly the silent degradation G8 forbids (plan2.md §16 D18, §22 F15)."""
+    this field an unreviewed PR is indistinguishable from an approved one; with
+    it, the run record and the PR body say plainly when no review happened."""
+
+    budget_exhausted: str | None = None
+    """The cap of the shared run budget (e.g. 'max_steps') that made
+    run_reviewer refuse to call any model, or None when a model was asked.
+
+    A refused review is 'unavailable' and fails open like a provider error or
+    unparseable output, but unlike them no model call happened. Callers that
+    must tell the two apart (eval/harness.py counts Reviewer calls) read this
+    field, never the summary's wording. Only agent/reviewer.py sets it:
+    from_dict and from_llm_text never read it, so a model's JSON cannot claim
+    a refusal."""
 
     def to_dict(self) -> dict:
         """JSON-serializable dict for DB persistence and API responses."""
@@ -261,8 +276,8 @@ class ReviewerOutput:
 
         # Fallback: couldn't extract JSON.  Default to approve so the pipeline
         # doesn't block — but mark the review as unavailable so nobody mistakes
-        # this for a real approval (D18 / §22 F15).  The raw text is preserved
-        # in the step trace.
+        # this for a real approval.  The raw text is preserved in the step
+        # trace.
         log.warning("could not parse ReviewerOutput JSON; approving as UNAVAILABLE")
         return cls(
             verdict="approve",
@@ -385,6 +400,13 @@ def _selftest() -> int:
     # Fallback when JSON fails
     r4 = ReviewerOutput.from_llm_text("Looks good to me, ship it!")
     check("fallback → approve", r4.approved)
+
+    # Only agent/reviewer.py marks a budget refusal; model output cannot.
+    r5 = ReviewerOutput.from_llm_text(json.dumps({
+        "verdict": "approve", "review_status": "unavailable",
+        "budget_exhausted": "max_steps",
+    }))
+    check("budget_exhausted not read from model output", r5.budget_exhausted is None)
 
     # ── _ensure_str_list ─────────────────────────────────────────────────
     print("_ensure_str_list")

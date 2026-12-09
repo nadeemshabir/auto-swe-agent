@@ -2,12 +2,13 @@
 agent/languages.py
 Multi-language source chunking — a declarative tree-sitter registry.
 
-Why this exists (docs/master-plan.md §5, "multi-language"): retrieval indexed
-Python only, so pointing the agent at a JavaScript, Go or Java repository gave
-it an empty index and no semantic layer at all. This module adds the other
-languages without a second parsing engine: each language declares WHICH node
-types are functions, classes, imports and constants, and one generic walker
-turns any of them into the same chunk dicts `agent.retrieval` already consumes.
+Why this exists: retrieval used to index Python only, so pointing the agent at
+a JavaScript, Go or Java repository gave it an empty index and no semantic
+layer at all. This module adds the other languages without a second parsing
+engine: each language declares WHICH node types are functions, classes,
+imports and constants, and one generic walker turns any of them into the same
+chunk dicts `agent.retrieval` already consumes. The supported languages and
+their grammar packages are listed in docs/retrieval.md.
 
 Design notes worth knowing:
 

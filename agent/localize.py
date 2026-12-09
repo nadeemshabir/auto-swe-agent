@@ -7,7 +7,7 @@ file and line outright, and backticked identifiers (`paginate()`, `MAX_STEPS`)
 can be grepped to their definition sites. Both signals are exact, free, and —
 unlike semantic retrieval — completely indifferent to how well anything is
 named. The Planner should see them before it sees anything ranked by
-similarity (docs/master-plan.md §2).
+similarity (docs/retrieval.md describes this trust order).
 
     extract_locations(issue_text, workspace) -> str
 
@@ -15,8 +15,10 @@ returns a short "KNOWN LOCATIONS" block (or '' when the issue carries no
 signal), built from:
 
   1. Traceback frames:  File "x/y.py", line 42  — kept when the file exists
-     in the workspace (deepest frames last, which is where the fault usually
-     is, so ordering is preserved).
+     in the workspace, under the rules the identifier grep's walk applies:
+     no '..', no symlink, nothing outside the workspace or under .git
+     (deepest frames last, which is where the fault usually is, so ordering
+     is preserved).
   2. Quoted identifiers: `backticked_names`, bare foo() calls, and dotted
      names mentioned in the text — each grepped (pure Python, no subprocess)
      to its definition line (`def name` / `class name` / `name =`).
@@ -31,6 +33,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 from pathlib import Path
 
 log = logging.getLogger("agent.localize")
@@ -63,16 +66,91 @@ def _def_patterns(name: str) -> list[re.Pattern]:
 
 
 def _iter_py_files(root: Path):
+    # Symlinked files are skipped, as is anything that resolves outside root:
+    # git stores symlinks and code that ran in the workspace can make them, so
+    # one can point at any file the worker can read (os.walk does not follow
+    # symlinked directories). So is anything but a regular file: such code can
+    # also leave a FIFO, and opening one blocks until something writes to it.
+    root_real = Path(os.path.realpath(root))
     seen = 0
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
         for fname in sorted(filenames):
             if not fname.endswith('.py'):
                 continue
+            path = Path(dirpath) / fname
+            if (path.is_symlink() or not path.is_file()
+                    or not path.resolve().is_relative_to(root_real)):
+                continue
             seen += 1
             if seen > _MAX_FILES_SCANNED:
                 return
-            yield Path(dirpath) / fname
+            yield path
+
+
+def _inside(real: Path, root_real: Path) -> bool:
+    """True if the real path `real` lies inside root_real, outside any .git
+    (in any letter case)."""
+    return (real.is_relative_to(root_real)
+            and not any(part.lower() == '.git' for part in real.relative_to(root_real).parts))
+
+
+# Opened without following a symlink in the last component, without blocking
+# and without leaking into a child.
+_OPEN_FLAGS = (getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+               | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NOCTTY', 0)
+               | getattr(os, 'O_BINARY', 0))
+try:                                        # the device of the procfs at /proc
+    _PROC_DEV = os.stat('/proc/self').st_dev
+except OSError:                             # no /proc (not Linux)
+    _PROC_DEV = None
+
+
+def _read_checked(path: Path, root_real: Path) -> bytes | None:
+    """The bytes of `path`, or None unless the file actually opened is a
+    regular file of at most _MAX_FILE_BYTES inside root_real, and not on
+    the procfs mounted at /proc. The walk checked the path, but code still
+    running in the workspace (a process a host-side test run left behind)
+    can swap in a FIFO since, which would block a plain open for good, or a
+    directory symlink out of it. procfs is recognised by its device, because
+    the path the kernel reports for the opened file is the one in the mount
+    namespace it was reached through: through another namespace, with
+    procfs bound inside the workspace there, the worker's own /proc files
+    would pass the path check."""
+    fd = os.open(path, os.O_RDONLY | _OPEN_FLAGS)
+    with os.fdopen(fd, 'rb') as fh:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_FILE_BYTES
+                or (_PROC_DEV is not None and st.st_dev == _PROC_DEV)):
+            return None
+        try:
+            real = Path(os.readlink(f'/proc/self/fd/{fd}'))
+        except OSError:
+            if os.path.isdir('/proc/self/fd'):
+                return None
+            real = None                     # no /proc (not Linux): the walk's checks only
+        if real is not None and not _inside(real, root_real):
+            return None
+        data = fh.read(_MAX_FILE_BYTES + 1)
+    return data if len(data) <= _MAX_FILE_BYTES else None
+
+
+def _traceback_file(root: Path, rel: Path) -> bool:
+    """True if `rel`, a path from the issue's traceback, names a regular file
+    in the workspace `root` under the rules _iter_py_files applies: no '..'
+    and no absolute path (either would reach outside), not a symlink,
+    resolving inside root and not under .git. The block that lists it goes
+    into the Planner's prompt and may reach the issue thread, so a file
+    outside the workspace must not be listed: that would tell whoever wrote
+    the issue which paths exist on the worker."""
+    if rel.is_absolute() or '..' in rel.parts:
+        return False
+    path = root / rel
+    try:
+        return (path.is_file() and not path.is_symlink()
+                and _inside(path.resolve(), Path(os.path.realpath(root))))
+    except (OSError, ValueError, RuntimeError):    # e.g. a NUL byte, a symlink loop
+        return False
 
 
 def _find_definitions(name: str, root: Path) -> list[str]:
@@ -80,13 +158,15 @@ def _find_definitions(name: str, root: Path) -> list[str]:
     short = name.rsplit('.', 1)[-1]        # Class.method → method
     patterns = _def_patterns(short)
     hits: list[str] = []
+    root_real = Path(os.path.realpath(root))
     for f in _iter_py_files(root):
         try:
-            if f.stat().st_size > _MAX_FILE_BYTES:
-                continue
-            text = f.read_bytes().decode('utf-8', 'replace')
+            data = _read_checked(f, root_real)
         except OSError:
             continue
+        if data is None:
+            continue
+        text = data.decode('utf-8', 'replace')
         for lineno, line in enumerate(text.splitlines(), 1):
             if any(p.search(line) for p in patterns):
                 hits.append(f"{f.relative_to(root).as_posix()}:{lineno}")
@@ -112,7 +192,7 @@ def extract_locations(issue_text: str, workspace: str | Path) -> str:
             parts = Path(raw.replace('\\', '/')).parts
             for take in range(min(4, len(parts)), 0, -1):
                 rel = Path(*parts[-take:])
-                if (root / rel).is_file():
+                if _traceback_file(root, rel):
                     candidate = rel.as_posix()
                     break
             if candidate:

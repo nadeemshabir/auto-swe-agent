@@ -3,11 +3,11 @@
 Replaces the unique constraint on (repo, issue_number) with a PARTIAL unique
 index restricted to status='running'.
 
-Why (plan2.md §16 D16, §22 F7/F10): the old constraint meant only one run per
-issue could ever exist, so re-running an issue overwrote its record — a strange
-property for a system whose main value is a durable audit trail. Worse, the
-orchestrator worked around it by mutating the row's primary key in place, which
-orphaned the run's own run_steps children.
+Why: the old constraint meant only one run per issue could ever exist, so
+re-running an issue overwrote its record — a strange property for a system
+whose main value is a durable audit trail. Worse, the orchestrator worked
+around it by mutating the row's primary key in place, which orphaned the run's
+own run_steps children.
 
 The new index keeps the guarantee that actually matters (never two agents
 working the same issue at once) while letting finished runs accumulate. Because

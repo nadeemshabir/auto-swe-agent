@@ -13,8 +13,10 @@ Mapping to the provider-neutral interface (agent/providers/base.py):
     tool_result_message() -> Content(role="tool", parts=[Part.from_function_response])
     count_tokens()        -> client.models.count_tokens(...).total_tokens
 
-Credentials resolve from GEMINI_API_KEY (or GOOGLE_API_KEY). Model defaults to
-gemini-3.5-flash; override with $LLM_MODEL. Verify the exact model id is current
+Credentials resolve from GEMINI_API_KEY (or GOOGLE_API_KEY). The model is the
+one get_provider() passes in (LLM_MODEL or a role's <ROLE>_MODEL, resolved in
+agent/providers/__init__.py); built without one, the adapter uses
+DEFAULT_MODELS["gemini"], gemini-3.5-flash. Verify the exact model id is current
 for your account — Gemini model names change often.
 """
 
@@ -24,6 +26,7 @@ import logging
 import os
 import time
 
+from . import DEFAULT_MODELS
 from .base import LLMResponse, ProviderError, ToolCall, ToolSpec, Usage
 
 log = logging.getLogger("agent.providers.gemini")
@@ -97,7 +100,9 @@ class GeminiProvider:
 
         self._genai = genai
         self._types = types
-        self.model = model or os.getenv("LLM_MODEL", "gemini-3.5-flash")
+        # Without a model, this provider's default, never $LLM_MODEL as is (see
+        # the matching note in anthropic_provider).
+        self.model = model or DEFAULT_MODELS[self.name]
         try:
             # Client() resolves GEMINI_API_KEY / GOOGLE_API_KEY from the env.
             self.client = genai.Client()
@@ -158,7 +163,7 @@ class GeminiProvider:
             # ask for a bare JSON object — received prose like
             #   "Maybe Random Utilities is a separate class... Let's plan: 1. ..."
             # JSON extraction then failed, both attempts fell back to raw text,
-            # and every structured field came back empty (plan2.md §22 F23).
+            # and every structured field came back empty.
             #
             # It also silently inflated prompt size on every subsequent turn,
             # since assistant_turn echoes the content back.

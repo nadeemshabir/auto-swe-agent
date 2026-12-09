@@ -1,14 +1,16 @@
 """
 tests/test_audit_improvements.py
-Tests for the December 2026 audit fixes (see docs/audit-2026-12.md):
+Tests for security, verification, retrieval and eval-harness fixes:
 
-  P0-1  host-side run_tests no longer leaks secrets to untrusted test code
-  P0-2  webhook deduplication is atomic (insert-first on the unique constraint)
-  P1-1  independent verification gate (baseline vs post-change suite runs)
-  P1-2  search_code (grep) tool
-  P1-3  retrieval: constants chunks, test de-prioritization, relevance floor
-  P1-4  edit_file keeps the vector index fresh
-  P1-5  eval harness mechanics (scored offline with a scripted provider)
+  - host-side run_tests no longer leaks secrets to untrusted test code
+  - search_code (grep) tool
+  - independent verification gate (baseline vs post-change suite runs)
+  - webhook deduplication is atomic (insert-first on the unique constraint)
+  - retrieval: constants chunks, test de-prioritization, relevance floor
+  - edit_file keeps the vector index fresh, and a Coder built without
+    retrieval has no retrieve_context and never re-indexes
+  - eval harness mechanics (scored offline with a scripted provider; its
+    parity with production is in tests/test_eval_harness_parity.py)
 """
 
 from __future__ import annotations
@@ -30,7 +32,7 @@ from agent.providers import LLMResponse, ToolCall, Usage
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# P0-1 — secret scrubbing for host-side test execution
+# Secret scrubbing for host-side test execution
 # ═════════════════════════════════════════════════════════════════════════════
 
 class TestSecretScrubbing:
@@ -68,7 +70,7 @@ class TestSecretScrubbing:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# P1-2 — search_code
+# search_code (grep tool)
 # ═════════════════════════════════════════════════════════════════════════════
 
 class TestSearchCode:
@@ -119,7 +121,7 @@ class TestSearchCode:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# P1-1 — independent verification
+# Independent verification
 # ═════════════════════════════════════════════════════════════════════════════
 
 class TestRunTestSuite:
@@ -176,7 +178,7 @@ class TestVerificationVerdicts:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# P0-2 — atomic webhook dedup
+# Atomic webhook dedup
 # ═════════════════════════════════════════════════════════════════════════════
 
 class TestWebhookDedup:
@@ -241,8 +243,8 @@ class TestWebhookDedup:
         assert len(enqueued) == 1
 
     def test_claim_recorded_before_enqueue(self, client):
-        """The audit row must exist (claimed) even when enqueueing explodes —
-        that ordering is what makes the dedup atomic."""
+        """The webhook_events row must exist (claimed) even when enqueueing
+        explodes — that ordering is what makes the dedup atomic."""
         post, enqueued = client
         import workers.tasks as wt
         original = wt.run_issue.apply_async
@@ -278,7 +280,7 @@ class TestWebhookDedup:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# P1-3 — retrieval: constants chunks, test de-prioritization, relevance floor
+# Retrieval: constants chunks, test de-prioritization, relevance floor
 # ═════════════════════════════════════════════════════════════════════════════
 
 class TestConstantsChunks:
@@ -379,7 +381,7 @@ class TestRetrieveRanking:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# P1-4 — edit_file refreshes the index
+# edit_file refreshes the index
 # ═════════════════════════════════════════════════════════════════════════════
 
 class TestEditReindex:
@@ -410,9 +412,52 @@ class TestEditReindex:
         assert "created new.py" in out
         assert (tmp_path / "new.py").read_text() == "x = 1\n"
 
+    def test_tools_without_retrieval_never_touch_the_index(self, tmp_path, monkeypatch):
+        """retrieval=False (the eval harness's --no-retrieval arm): there is no
+        retrieve_context tool, and edits, created or modified, do not re-index."""
+        calls = []
+
+        class StubRetrieval:
+            @staticmethod
+            def index_file(path, root):
+                calls.append(path)
+                return 1
+
+        monkeypatch.setattr(loop_mod, "_load_retrieval", lambda: StubRetrieval)
+        tools = default_tools(tmp_path, retrieval=False)
+        assert "retrieve_context" not in tools
+        tools["edit_file"][1]({"path": "new.py", "old_string": "",
+                               "new_string": "x = 1\n"})
+        tools["edit_file"][1]({"path": "new.py", "old_string": "x = 1",
+                               "new_string": "x = 2"})
+        assert calls == []
+        assert (tmp_path / "new.py").read_text() == "x = 2\n"
+
+
+class TestCoderWithoutRetrieval:
+    """ReActAgent(retrieval=False) has no semantic retrieval anywhere: not in
+    its tools, and not in a system prompt that would tell it to start there.
+    The default (what the pipeline builds) is unchanged."""
+
+    def test_no_retrieval_coder(self, tmp_path):
+        agent = loop_mod.ReActAgent(workspace=tmp_path, retrieval=False,
+                                    provider=ScriptedProvider([]))
+        assert "retrieve_context" not in agent.tools
+        assert [s.name for s in agent._specs] == [
+            "read_file", "edit_file", "search_code", "run_tests", "list_dir"]
+        assert "retrieve_context" not in agent.system
+        assert "search_code" in agent.system      # only that line was dropped
+
+    def test_default_coder_unchanged(self, tmp_path):
+        agent = loop_mod.ReActAgent(workspace=tmp_path, provider=ScriptedProvider([]))
+        assert agent.system == loop_mod.DEFAULT_SYSTEM
+        assert [s.name for s in agent._specs] == [
+            "retrieve_context", "read_file", "edit_file", "search_code",
+            "run_tests", "list_dir"]
+
 
 # ═════════════════════════════════════════════════════════════════════════════
-# P1-5 — eval harness mechanics (offline, scripted provider)
+# Eval harness mechanics (offline, scripted provider)
 # ═════════════════════════════════════════════════════════════════════════════
 
 class ScriptedProvider:

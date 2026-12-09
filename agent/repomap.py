@@ -3,7 +3,7 @@ agent/repomap.py
 A ranked structural map of the repository — context that does not depend on
 semantic similarity or on anyone having chosen good names.
 
-Why this exists (docs/master-plan.md §2): dense retrieval answers "what text
+Why this exists (see docs/retrieval.md): dense retrieval answers "what text
 looks like this query", which fails exactly when identifiers are meaningless
 and the meaning sits past the embedder's window. Structure doesn't care what
 things are called: a function referenced from eleven files is important whether
@@ -18,12 +18,14 @@ built here on the standard library alone:
     3. Rank files with personalized PageRank. The personalization vector
        boosts files the issue text actually mentions (by filename or by a
        symbol defined there), so the map leans toward the task at hand.
-    4. Render the top files with their definition signatures, newest-first
+    4. Render the top files with their definition signatures, best-first
        by rank, cut to a token budget.
 
 No embeddings, no network, no tree-sitter dependency — `ast` only, so the map
-costs milliseconds and can never fail for infrastructure reasons. Python-only,
-matching the rest of the retrieval layer.
+costs milliseconds and can never fail for infrastructure reasons. Python-only
+for now, unlike semantic chunking, which `agent/languages.py` extends to other
+languages: the map reads only .py files, so a repo with no parseable Python
+gets an empty map.
 
 Standalone usage:
     from agent.repomap import build_repo_map
@@ -71,12 +73,23 @@ def _estimate_tokens(text: str) -> int:
 
 
 def _walk_py(root: str):
+    # Symlinked files are skipped, as is anything that resolves outside root:
+    # git stores symlinks and code that ran in the workspace can make them, so
+    # one can point at any file the worker can read (retrieval._inside does
+    # the same; os.walk does not follow symlinked directories). So is anything
+    # but a regular file: such code can also leave a FIFO, and opening one
+    # blocks until something writes to it.
+    root_real = os.path.realpath(root)
+    prefix = root_real.rstrip(os.sep) + os.sep
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS
                        and not os.path.exists(os.path.join(dirpath, d, 'pyvenv.cfg'))]
         for fname in sorted(filenames):
-            if fname.endswith('.py'):
-                yield os.path.join(dirpath, fname)
+            fpath = os.path.join(dirpath, fname)
+            if (fname.endswith('.py') and not os.path.islink(fpath)
+                    and os.path.isfile(fpath)
+                    and os.path.realpath(fpath).startswith(prefix)):
+                yield fpath
 
 
 def _signature(node: ast.AST) -> str:

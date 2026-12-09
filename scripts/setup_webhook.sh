@@ -7,7 +7,7 @@
 #   bash scripts/setup_webhook.sh --repo owner/name --delete
 #
 # This removes the manual "go into repo settings and configure a webhook" step
-# (plan2.md §18 M13, §21 Phase 0).
+# when connecting a repository to a local or deployed agent.
 #
 # Idempotent, and specifically designed for ngrok's rotating URLs: if a hook
 # already points at some */webhooks/github, its URL is UPDATED in place rather
@@ -17,16 +17,19 @@
 # Requires in the environment or .env:
 #   GITHUB_TOKEN           a PAT with 'admin:repo_hook' (or classic 'repo') scope
 #   GITHUB_WEBHOOK_SECRET  the HMAC secret; the API verifies every payload
-#                          against it and rejects unsigned requests (§9)
+#                          against it and rejects unsigned requests
+# Optional, likewise:
+#   GITHUB_API_URL         GitHub Enterprise's API, e.g.
+#                          https://ghe.example.com/api/v3 (default github.com's)
 #
-# Neither value is ever printed.
+# Neither secret is ever printed, nor put on a command line (see gh_api).
+# Needs curl 7.55 or newer.
 set -euo pipefail
 
 REPO=""
 URL=""
 ACTION="setup"
 WEBHOOK_PATH="/webhooks/github"
-API="${GITHUB_API_URL:-https://api.github.com}"
 
 usage() {
     sed -n '2,12p' "$0" | sed 's/^# \?//'
@@ -60,6 +63,12 @@ if [[ -f "$ROOT/.env" ]]; then
     done < "$ROOT/.env"
 fi
 
+# After .env, so a GitHub Enterprise URL kept there is the one the token goes to.
+# Trailing slashes dropped, as agent/github.py drops them; "${API}${path}"
+# would otherwise request ".../api/v3//repos/...".
+API="${GITHUB_API_URL:-https://api.github.com}"
+while [[ "$API" == */ ]]; do API="${API%/}"; done
+
 # ── validate ────────────────────────────────────────────────────────────────
 [[ -n "$REPO" ]] || { echo "error: --repo owner/name is required" >&2; usage; }
 [[ "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
@@ -76,18 +85,43 @@ if [[ "$ACTION" == "setup" ]]; then
     [[ -n "$URL" ]] || { echo "error: --url https://host is required" >&2; usage; }
     [[ "$URL" =~ ^https:// ]] \
         || { echo "error: --url must be https (GitHub will not send secrets over http)" >&2; exit 1; }
-    : "${GITHUB_WEBHOOK_SECRET:?GITHUB_WEBHOOK_SECRET is not set — the API rejects unsigned webhooks (fail-closed, §9)}"
+    : "${GITHUB_WEBHOOK_SECRET:?GITHUB_WEBHOOK_SECRET is not set — the API rejects unsigned webhooks (fail-closed)}"
 fi
 
+# ── keep the secrets off curl's command line ────────────────────────────────
+# Every local user can read a running process's command line (ps,
+# /proc/<pid>/cmdline). So curl gets the token from a header file only this
+# user can read (-H @file), and request bodies, which carry
+# GITHUB_WEBHOOK_SECRET, on stdin. Both are written by printf, a bash builtin,
+# so no process is started with either on its command line.
+command -v curl >/dev/null 2>&1 || { echo "error: curl is required" >&2; exit 1; }
+read -r _ curl_version _ <<< "$(curl --version 2>/dev/null || true)"
+IFS=. read -r curl_major curl_minor _ <<< "$curl_version"
+if [[ "$curl_major" =~ ^[0-9]+$ && "$curl_minor" =~ ^[0-9]+$ ]] \
+        && (( curl_major < 7 || (curl_major == 7 && curl_minor < 55) )); then
+    echo "error: curl ${curl_version} is too old: 7.55 or newer is needed to read headers from a file" >&2
+    exit 1
+fi
+
+AUTH_HEADER_FILE=""
+trap '[[ -z "$AUTH_HEADER_FILE" ]] || rm -f -- "$AUTH_HEADER_FILE"' EXIT
+trap 'exit 1' HUP INT TERM
+AUTH_HEADER_FILE="$(umask 077 && mktemp)"
+printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN" > "$AUTH_HEADER_FILE"
+
 gh_api() {
-    # gh_api METHOD PATH [BODY]  ->  prints "HTTP_STATUS<newline>BODY"
+    # gh_api METHOD PATH [BODY]  ->  prints "BODY<newline>HTTP_STATUS"
     local method="$1" path="$2" body="${3:-}"
     local args=(-sS -w '\n%{http_code}' -X "$method"
-                -H "Authorization: Bearer ${GITHUB_TOKEN}"
+                -H "@${AUTH_HEADER_FILE}"
                 -H "Accept: application/vnd.github+json"
                 -H "X-GitHub-Api-Version: 2022-11-28")
-    [[ -n "$body" ]] && args+=(-H "Content-Type: application/json" -d "$body")
-    curl "${args[@]}" "${API}${path}"
+    if [[ -n "$body" ]]; then
+        printf '%s' "$body" \
+            | curl "${args[@]}" -H "Content-Type: application/json" --data-binary @- "${API}${path}"
+    else
+        curl "${args[@]}" "${API}${path}"
+    fi
 }
 
 # Takes the response as an ARGUMENT, not on stdin. Piping into this function
@@ -185,7 +219,8 @@ setup)
 
     # Only 'issues' events are actionable today (agent/github.py
     # parse_webhook_event). Subscribing to more would just be noise the
-    # endpoint answers 204 to. CI-failure recovery (M16) will add check_suite.
+    # endpoint answers 204 to. Recovering from failed CI runs, listed under
+    # "What's next" in README.md, would add check_suite.
     PAYLOAD="$(python3 -c "
 import json, os, sys
 print(json.dumps({

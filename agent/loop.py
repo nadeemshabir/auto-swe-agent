@@ -30,11 +30,15 @@ Offline self-test: python -m agent.loop            (exercises tools, no API key 
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
+import signal
+import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -63,55 +67,108 @@ log = logging.getLogger("agent.loop")
 
 # ── limits (tunable) ─────────────────────────────────────────────────────────
 MAX_READ_BYTES        = 200_000   # cap a single read_file
+MAX_WHOLE_FILE_BYTES  = 2_000_000 # cap a file search_code or edit_file reads whole
 MAX_TOOL_RESULT_CHARS = 16_000    # cap any tool result before it hits context
 RUN_TESTS_TIMEOUT     = 300       # seconds
 RETRIEVE_TOKEN_BUDGET = 4_000     # context packed per retrieve_context call
 MAX_SEARCH_RESULTS    = 100       # cap search_code hits before truncation
+HOST_TESTS_POLL_S     = 0.5       # how often a host-side test run checks that pytest is still running
+HOST_TESTS_DRAIN_S    = 5.0       # how long it then waits for the rest of the output
 
 
 # ── secret hygiene for host-side test execution ──────────────────────────────
 # When the sandbox is OFF (the default), `run_tests` executes the target repo's
-# own test code ON THE HOST with subprocess.run — which inherits os.environ,
-# including GITHUB_TOKEN, the LLM API keys, and the database URL. A malicious
-# (or merely curious) test file can read and exfiltrate them, because the host
-# has network access. The sandbox solves this properly (`--network none`, no
-# env); this is the defence for the host path: pass tests a scrubbed copy of
-# the environment instead of the real one.
+# own test code ON THE HOST in a child process — which by default inherits
+# os.environ, including GITHUB_TOKEN, the LLM API keys, and the database URL.
+# A malicious (or merely curious) test file can read and exfiltrate them,
+# because the host has network access. The sandbox solves this properly
+# (`--network none`, none of the worker's environment); this is the defence
+# for the host path: pass tests a scrubbed copy of the environment instead
+# of the real one.
 #
-# Denylist by exact name AND by substring pattern, because .env files grow:
-# an operator who adds MY_NEW_SERVICE_TOKEN should not need to find this list.
-_SECRET_ENV_EXACT = frozenset({
-    "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-    "GITHUB_WEBHOOK_SECRET", "AGENT_API_TOKEN",
-    "DATABASE_URL", "REDIS_URL",
-})
-_SECRET_ENV_PATTERNS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD",
-                        "CREDENTIAL", "PRIVATE")
-
-# Names that match a pattern but are not secrets and are commonly load-bearing
-# for test runs (e.g. ANSIBLE_SSH_RETRIES would NOT be here; keep this short).
-_SECRET_ENV_ALLOW = frozenset({"PYTHONDONTWRITEBYTECODE", "SSH_AUTH_SOCK"})
+# _scrubbed_env() returns a copy of os.environ with every secret-looking
+# variable removed (a denylist by exact name AND by substring pattern). The
+# rules live in agent/envscrub.py, which agent/github.py (host-side git) and
+# agent/sandbox.py (the docker CLI) share.
+try:
+    from .envscrub import scrubbed_env as _scrubbed_env
+except ImportError:  # executed as a loose script (see the imports above)
+    from agent.envscrub import scrubbed_env as _scrubbed_env
 
 
-def _scrubbed_env() -> dict[str, str]:
-    """A copy of os.environ with every secret-looking variable removed.
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """SIGKILL every process left in the group that `proc` leads (it was
+    started with start_new_session=True, so its pid is the group id). A
+    group that is already gone is fine."""
+    if not hasattr(os, "killpg"):        # not POSIX: there are no groups to kill
+        if proc.poll() is None:
+            proc.kill()
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError as e:                 # e.g. EPERM: nothing in it could be signalled
+        log.warning("could not kill the process group of test run %d: %s", proc.pid, e)
 
-    Used as the env for host-side test subprocesses, so untrusted repo code
-    never sees the agent's own credentials. PATH, HOME, locale and the rest
-    pass through untouched — tests need those.
-    """
-    out = {}
-    for name, value in os.environ.items():
-        if name in _SECRET_ENV_ALLOW:
-            out[name] = value
-            continue
-        if name in _SECRET_ENV_EXACT:
-            continue
-        upper = name.upper()
-        if any(p in upper for p in _SECRET_ENV_PATTERNS):
-            continue
-        out[name] = value
-    return out
+
+def _run_host_tests(cmd: list[str], workspace: Path, timeout: float) -> tuple[int, str]:
+    """Run a test command on the host, in `workspace`, and return its exit
+    code and stdout + stderr (decoded as UTF-8, any invalid byte replaced,
+    newlines normalized to \\n). Raises subprocess.TimeoutExpired after
+    `timeout` seconds, and OSError if the command cannot start.
+
+    The command runs in a session of its own, and whenever this returns or
+    raises (a timeout, or an exception such as Celery's soft time limit) the
+    whole process group is killed. Otherwise a process the repository's test
+    code started in the background would outlive the run: it could change
+    the workspace while the worker goes on with it (the file tools, the
+    diff, the commit), and read the environment of the git commands that
+    carry the GitHub credential (ls-remote, push).
+
+    The output pipes are not waited on to close: a background process that
+    inherited them would hold them open, so the run would hang until the
+    timeout. Once pytest itself has exited, its group is killed and what is
+    left in the pipes is collected. A process that moved to a process group
+    of its own (setpgid, or setsid as a daemon does) escapes the kill; the
+    output is then collected for HOST_TESTS_DRAIN_S at most."""
+    # env=_scrubbed_env(): the repo's own test code runs here, on the host,
+    # with network access. It must never see GITHUB_TOKEN or the LLM keys
+    # (see _scrubbed_env above). With the sandbox the tests get none of the
+    # worker's environment: the container is given only HOME=/tmp, and the
+    # docker CLI a scrubbed copy (agent/sandbox.py, _docker_env). This is
+    # the single highest-value line in this file.
+    proc = subprocess.Popen(cmd, cwd=str(workspace), stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=_scrubbed_env(),
+                            start_new_session=True)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            wait = min(HOST_TESTS_POLL_S, deadline - time.monotonic())
+            if wait <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            try:
+                out, err = proc.communicate(timeout=wait)
+                break
+            except subprocess.TimeoutExpired:
+                if proc.poll() is None:
+                    continue                    # pytest is still running
+            # pytest has exited, but something it started holds its pipes.
+            _kill_process_group(proc)
+            try:
+                out, err = proc.communicate(timeout=HOST_TESTS_DRAIN_S)
+            except subprocess.TimeoutExpired as e:   # held from outside the group
+                out, err = e.output, e.stderr
+            break
+        return proc.returncode, _decode_text(out or b"") + _decode_text(err or b"")
+    finally:
+        _kill_process_group(proc)
+        try:
+            proc.wait(timeout=HOST_TESTS_DRAIN_S)
+        except subprocess.TimeoutExpired:
+            log.warning("test run %d did not exit after SIGKILL", proc.pid)
+        for pipe in (proc.stdout, proc.stderr):
+            pipe.close()
 
 
 # Red/Green evidence headings in the Coder's final summary. Tolerant of the
@@ -178,6 +235,12 @@ Working rules:
   changed and why, then stop.
 """
 
+# The prompt for a Coder built with retrieval=False (the eval harness's
+# --no-retrieval arm): the same text without the line that tells the model to
+# start with a tool it does not have.
+_RETRIEVE_CONTEXT_LINE = "- retrieve_context: semantic search to locate relevant code. Start here.\n"
+NO_RETRIEVAL_SYSTEM = DEFAULT_SYSTEM.replace(_RETRIEVE_CONTEXT_LINE, "")
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # Budget controller
@@ -229,14 +292,157 @@ class ToolError(Exception):
 #makes sure LLM can't access files outside the workspace/repo
 def _safe_path(workspace: Path, p: str | None) -> Path:
     """Resolve `p` (relative to workspace, or absolute) and refuse anything
-    outside the workspace root — blocks path traversal (../../etc/passwd)."""
-    if not p or not str(p).strip(): 
+    outside the workspace root — blocks path traversal (../../etc/passwd).
+
+    Also refuses anything at or under a directory named .git, at the top
+    level or nested, in any letter case. agent/github.py runs git ON THE HOST
+    in this workspace, and git executes commands that a repository's config
+    names (filter drivers, diff.external, an ext:: remote rewrite), so a
+    .git/config written through edit_file, or a nested repository created
+    with one, would run code as the worker. The check is on the resolved
+    path, so a symlink into .git is refused too. Git never tracks a .git
+    path component, in any case, so no repository content is lost to it."""
+    if not p or not str(p).strip():
         raise ToolError("path is required")
     cand = Path(p)
     target = (cand if cand.is_absolute() else workspace / cand).resolve()
     if target != workspace and workspace not in target.parents:
         raise ToolError(f"path {p!r} escapes the workspace root")
+    if any(part.lower() == ".git" for part in target.relative_to(workspace).parts):
+        raise ToolError(f"path {p!r} is inside git metadata (.git), which the "
+                        f"tools never read or write")
     return target
+
+
+# ── checking the file actually opened ─────────────────────────────────────────
+# _safe_path checks a path, and the tools open it a moment later. In between,
+# code still running in the workspace can swap a directory on that path for a
+# symlink: with the sandbox off, a process a host-side test run left behind
+# (one that moved out of the run's process group, which _run_host_tests
+# kills); the sandbox's container is paused while the tools run. Pointed
+# outside the workspace, the swap would make the tools read or write a file
+# there. Pointed at /proc/self, it would make them open the worker's own
+# /proc files, where environ holds every secret. The kernel keeps that file
+# even from the worker once it is non-dumpable and not root
+# (workers/__init__.py), but a worker running as root, or a dumpable one
+# (python -m agent.loop, the eval harness), would return it, and the
+# world-readable ones stay readable to any worker.
+# So the tools also check the file they actually opened. It is opened without
+# following a symlink in its last component and without blocking (a FIFO
+# swapped in would block the open until its other end was opened), and it
+# must be a regular file (for the directory a new file goes into, a
+# directory) whose real path, as the kernel reports it in /proc/self/fd, lies
+# inside the workspace, outside any .git (in any letter case) and outside
+# /proc, and which is not on the procfs mounted there either (_check_opened
+# says why the path is not enough). Only then is it read or written, through
+# that same descriptor. A symlink inside the workspace still works as before,
+# because the tools open the path _safe_path resolved, which is the file it
+# points to. (edit_file makes a new file's missing parent directories by
+# path, before the check, so a swap can at most leave empty directories
+# elsewhere; the file goes only into the directory checked.) Without
+# /proc/self/fd (not Linux) only the path checks and the file-type check
+# apply.
+_OPEN_FLAGS = (getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+               | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0)
+               | getattr(os, "O_BINARY", 0))
+_OPEN_TAKES_DIR_FD = os.open in os.supports_dir_fd      # not on Windows
+try:                                     # the device of the procfs at /proc
+    _PROC_DEV = os.stat("/proc/self").st_dev
+except OSError:                          # no /proc (not Linux)
+    _PROC_DEV = None
+
+
+def _check_opened(fd: int, workspace: Path, shown: str, doing: str,
+                  directory: bool = False) -> None:
+    """Raise ToolError unless `fd` passes the checks described above."""
+    st = os.fstat(fd)
+    changed = ToolError(f"path {shown!r} changed while it was being {doing}")
+    if not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)):
+        raise changed
+    try:
+        real = Path(os.readlink(f"/proc/self/fd/{fd}"))
+    except OSError:
+        if os.path.isdir("/proc/self/fd"):
+            raise changed from None
+        return                           # no /proc (not Linux)
+    if real != workspace and workspace not in real.parents:
+        raise changed
+    if any(part.lower() == ".git" for part in real.relative_to(workspace).parts):
+        raise changed
+    # Nothing in a workspace is ever in /proc. By path, this covers a
+    # workspace directory that was itself replaced by a symlink to
+    # /proc/self before the tools were built: the path checks then pass, as
+    # everything is "inside" it. By device, it covers what no path check
+    # can: the path the kernel reports is the one in the mount namespace the
+    # file was reached through. Code that ran in the workspace can make a
+    # mount namespace of its own (where user namespaces are allowed), bind
+    # procfs inside the workspace there, and swap in a symlink through
+    # /proc/<pid>/root of its process; the worker's own /proc files then
+    # show up as files in the workspace.
+    if real.parts[:2] == ("/", "proc") or (_PROC_DEV is not None and st.st_dev == _PROC_DEV):
+        raise ToolError(f"path {shown!r} is in /proc, which the tools never read or write")
+
+
+def _open_checked(workspace: Path, path, flags: int, shown: str, doing: str,
+                  dir_fd: int | None = None, directory: bool = False) -> int:
+    """os.open `path` (with _OPEN_FLAGS) and return the descriptor once the
+    file opened passes _check_opened; ToolError if it does not, OSError for
+    an ordinary failure to open."""
+    try:
+        fd = os.open(path, flags | _OPEN_FLAGS, 0o666, dir_fd=dir_fd)
+    except OSError as e:
+        # A symlink in the last component (ELOOP; ENOTDIR for a directory),
+        # or a FIFO or socket (ENXIO), where the path checks found a regular
+        # file or a directory a moment ago.
+        if e.errno in (errno.ELOOP, errno.ENXIO) or (directory and e.errno == errno.ENOTDIR):
+            raise ToolError(f"path {shown!r} changed while it was being {doing}") from None
+        raise
+    try:
+        _check_opened(fd, workspace, shown, doing, directory)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_checked(workspace: Path, target: Path, shown: str, limit: int) -> bytes:
+    """At most `limit` bytes of the file at `target`, read through a checked
+    descriptor (_open_checked)."""
+    fd = _open_checked(workspace, target, os.O_RDONLY, shown, "read")
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read(limit)
+
+
+def _write_checked(workspace: Path, target: Path, shown: str, data: bytes) -> None:
+    """Replace the contents of the existing file at `target` with `data`,
+    through a checked descriptor: it is truncated after the check, never by
+    the open."""
+    fd = _open_checked(workspace, target, os.O_WRONLY, shown, "written")
+    with os.fdopen(fd, "wb") as fh:
+        fh.truncate(0)
+        fh.write(data)
+
+
+def _create_checked(workspace: Path, target: Path, shown: str, data: bytes) -> None:
+    """Create the file `target` holding `data`; its directory must exist.
+    The directory is opened and checked first, and the file is created
+    relative to that descriptor, exclusively and without following a
+    symlink, so it can only appear in the directory that was checked.
+    FileExistsError if the name is taken."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _OPEN_FLAGS
+    if not _OPEN_TAKES_DIR_FD:                   # the path checks only
+        fd = os.open(target, flags, 0o666)
+    else:
+        dir_fd = _open_checked(workspace, target.parent,
+                               os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+                               shown, "created", directory=True)
+        try:
+            fd = os.open(target.name, flags, 0o666, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+
 
 #if output is very big then truncate it to last {limit} chars, because those are the ones which actually matter
 def _tail(text: str, limit: int) -> str:
@@ -250,16 +456,12 @@ def _clip(text: str, limit: int) -> str:
         return text
     return text[:limit] + f"\n... [truncated to first {limit} chars]"
 
-def _read_text(path: Path) -> str:
-    """Read as UTF-8 with newlines normalized to LF. Uses read_bytes (not
-    read_text) so the OS never rewrites line endings — the model always sees
-    \\n, so its \\n-based edits match regardless of platform."""
-    return path.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-
-
-def _write_text(path: Path, text: str) -> None:
-    """Write UTF-8 with LF endings, bypassing platform newline translation."""
-    path.write_bytes(text.encode("utf-8"))
+def _decode_text(data: bytes) -> str:
+    """Decode as UTF-8 with newlines normalized to LF. The tools read and
+    write bytes, never text mode, so the OS never rewrites line endings — the
+    model always sees \\n, so its \\n-based edits match regardless of
+    platform; what they write is UTF-8 with LF endings."""
+    return data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
 #imports retrieval module when needed - lazy import otherwise it will import the whole module every time when called. + it handles the import error also
 def _load_retrieval():
@@ -271,7 +473,8 @@ def _load_retrieval():
     return retrieval
 
 
-def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "callable"]]:
+def default_tools(workspace: Path, sandbox=None,
+                  retrieval: bool = True) -> dict[str, tuple[ToolSpec, "callable"]]:
     """Build the default tool set bound to `workspace`.
     Returns name -> (spec, handler). A handler takes the model's args dict and
     returns a string, or raises ToolError.
@@ -279,7 +482,12 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
     If `sandbox` (an agent.sandbox.Sandbox) is given, `run_tests` is dispatched
     into the hardened container instead of running on the host — the only piece
     that executes untrusted repo code. Everything else (retrieval, reads, edits,
-    listing) stays host-side against the workspace, as designed."""
+    listing) stays host-side against the workspace, as designed.
+
+    `retrieval=False` leaves semantic retrieval out entirely: no
+    retrieve_context tool, and edit_file does not re-index the files it
+    changes, so nothing reads or writes the vector index. The eval harness's
+    --no-retrieval arm uses it; the pipeline keeps the default."""
 
     # retrieve_context — semantic search over the indexed codebase.
     # Takes `query` (required) and `k` (optional, default 8 = max chunks).
@@ -297,11 +505,11 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
         if k < 1:
             raise ToolError("k must be >= 1")
         try:
-            retrieval = _load_retrieval()
+            retrieval_mod = _load_retrieval()
         except ImportError as e:
             raise ToolError(f"retrieval is unavailable (missing dependency): {e}")
         try:
-            ctx = retrieval.assemble_context(
+            ctx = retrieval_mod.assemble_context(
                 query, repo=str(workspace), k=k,
                 token_budget=RETRIEVE_TOKEN_BUDGET,
             )
@@ -322,11 +530,14 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
         if not target.is_file():
             raise ToolError(f"not a file: {args.get('path')}")
         try:
-            data = target.read_bytes()
+            # Never more than is shown: a sparse file costs no disk to plant
+            # in the workspace, yet reading it whole allocates its full size.
+            # The file actually opened is checked too (_open_checked).
+            data = _read_checked(workspace, target, args.get("path"), MAX_READ_BYTES + 1)
         except OSError as e:
             raise ToolError(f"could not read {args.get('path')}: {e}")
         truncated = len(data) > MAX_READ_BYTES
-        text = data[:MAX_READ_BYTES].decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+        text = _decode_text(data[:MAX_READ_BYTES])
         if truncated:
             text += f"\n... [file truncated at {MAX_READ_BYTES} bytes]"
         return text
@@ -347,22 +558,32 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
             """Best-effort re-index of an edited file, so retrieve_context
             tracks the working tree rather than the clone-time snapshot. A
             failure here must never fail the edit — the edit is already on
-            disk, which is the part that matters."""
+            disk, which is the part that matters. Skipped when the tool set
+            was built without retrieval."""
+            if not retrieval:
+                return
             try:
-                retrieval = _load_retrieval()
-                retrieval.index_file(str(p), str(workspace))
+                retrieval_mod = _load_retrieval()
+                retrieval_mod.index_file(str(p), str(workspace))
             except Exception as e:
                 log.debug("post-edit re-index of %s skipped: %s", p, e)
 
         if old == "":                      # create a new file
+            already_exists = ToolError(
+                f"{path} already exists; to modify it pass the exact text to "
+                f"replace as old_string"
+            )
             if target.exists():
-                raise ToolError(
-                    f"{path} already exists; to modify it pass the exact text to "
-                    f"replace as old_string"
-                )
+                raise already_exists
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                _write_text(target, new)
+            except OSError as e:
+                raise ToolError(f"could not create {path}: {e}")
+            try:
+                # In the directory checked after opening it (_create_checked).
+                _create_checked(workspace, target, path, new.encode("utf-8"))
+            except FileExistsError:
+                raise already_exists from None
             except OSError as e:
                 raise ToolError(f"could not create {path}: {e}")
             _refresh_index(target)
@@ -370,10 +591,29 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
 
         if not target.exists():
             raise ToolError(f"file not found: {path}")
+        # Only a regular file of bounded size is read whole and rewritten.
+        # Code that ran in the workspace can leave a FIFO there (git cannot
+        # store one), and opening it blocks until something writes to it,
+        # which nothing does while the sandbox is paused; or a sparse file,
+        # which costs no disk but claims any size. Both checks are made again
+        # on the file actually opened (_open_checked, and the read's limit).
+        if not target.is_file():
+            raise ToolError(f"not a file: {path}")
+
+        def too_large(size) -> ToolError:
+            return ToolError(f"{path} is too large to edit ({size} bytes; "
+                             f"the limit is {MAX_WHOLE_FILE_BYTES})")
+
         try:
-            content = _read_text(target)
+            size = target.stat().st_size
+            if size > MAX_WHOLE_FILE_BYTES:
+                raise too_large(size)
+            data = _read_checked(workspace, target, path, MAX_WHOLE_FILE_BYTES + 1)
         except OSError as e:
             raise ToolError(f"could not read {path}: {e}")
+        if len(data) > MAX_WHOLE_FILE_BYTES:      # it grew after the stat
+            raise too_large(f"more than {MAX_WHOLE_FILE_BYTES}")
+        content = _decode_text(data)
         count = content.count(old)
         if count == 0:
             raise ToolError(
@@ -386,7 +626,7 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
                 f"it is unique"
             )
         try:
-            _write_text(target, content.replace(old, new, 1))
+            _write_checked(workspace, target, path, content.replace(old, new, 1).encode("utf-8"))
         except OSError as e:
             raise ToolError(f"could not write {path}: {e}")
         _refresh_index(target)
@@ -409,7 +649,7 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
                 return sandbox.run_tests(target or None)
             except SandboxError as e:
                 # a sandbox/daemon failure is a recoverable tool error — the
-                # model sees it and can adapt (plan §9).
+                # model sees it and can adapt.
                 raise ToolError(f"sandbox error: {e}")
 
         target_arg = str(_safe_path(workspace, target)) if target else str(workspace)
@@ -423,29 +663,24 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
 
         cmd = [python, "-m", "pytest", "-q", target_arg]
         try:
-            # env=_scrubbed_env(): the repo's own test code runs here, on the
-            # host, with network access. It must never see GITHUB_TOKEN or the
-            # LLM keys (see _scrubbed_env above; the sandbox path passes no env
-            # at all). This is the single highest-value line in this file.
-            proc = subprocess.run(
-                cmd, cwd=str(workspace), capture_output=True, text=True,
-                timeout=RUN_TESTS_TIMEOUT, env=_scrubbed_env(),
-            )
+            # With the scrubbed environment, in a session of its own whose
+            # processes are all killed when it ends (_run_host_tests).
+            returncode, out = _run_host_tests(cmd, workspace, RUN_TESTS_TIMEOUT)
         except subprocess.TimeoutExpired:
             raise ToolError(f"tests timed out after {RUN_TESTS_TIMEOUT}s")
         except (FileNotFoundError, OSError) as e:  # pragma: no cover
             raise ToolError(f"could not launch pytest: {e}")
-        out = _tail((proc.stdout or "") + (proc.stderr or ""), MAX_TOOL_RESULT_CHARS)
-        return f"exit code: {proc.returncode}\n{out}"
+        return f"exit code: {returncode}\n{_tail(out, MAX_TOOL_RESULT_CHARS)}"
     
     # search_code — exact / regex text search across the workspace.
     #
-    # The cheapest, most reliable tool in any coding agent, and the escape
-    # hatch for exactly the cases where semantic retrieval fails (an exact
-    # identifier from a stack trace, a config constant that was never indexed,
-    # a non-Python file). See docs/future-goals.md §3 — "highest-value loop
-    # change". Pure Python so it needs no grep/rg binary and works identically
-    # on every platform.
+    # The cheapest, most reliable tool in any coding agent. It reads the files
+    # directly and needs no index, so it works whether or not semantic
+    # indexing succeeded, and it finds text the semantic index never holds:
+    # files in no chunked language (config files, Markdown, shell scripts)
+    # and code that is in no chunk, such as an `if __name__ == "__main__":`
+    # block. See docs/retrieval.md (exact-text search). Pure Python so it
+    # needs no grep/rg binary and works identically on every platform.
     def search_code(args: dict) -> str:
         pattern = args.get("pattern")
         if not pattern or not str(pattern).strip():
@@ -472,13 +707,35 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
 
         hits: list[str] = []
         truncated = False
+        ws_real = workspace.resolve()
         for f in candidates:
-            try:
-                if f.stat().st_size > 2_000_000:
-                    continue           # skip huge files (likely data/binaries)
-                text = f.read_bytes().decode("utf-8", "replace")
-            except OSError:
+            # A symlink, committed (git stores them) or made by code that ran
+            # in the workspace, can point at any file the worker can read,
+            # and read_file refuses it (_safe_path), so the search must not
+            # read it either. os.walk does not follow symlinked directories;
+            # this skips symlinked files, and anything else that resolves
+            # outside the workspace. A link to another workspace file adds
+            # nothing: that file is searched under its own path (unless it
+            # sits in a skipped directory).
+            if f.is_symlink() or not f.resolve().is_relative_to(ws_real):
                 continue
+            try:
+                st = f.stat()
+                # Regular files only: a FIFO, which code that ran in the
+                # workspace can leave (git cannot store one), blocks the read
+                # until something writes to it, and nothing does while the
+                # sandbox is paused. Huge files are skipped (likely data or
+                # binaries; a sparse one costs no disk to plant). The file
+                # actually opened is checked again, so one swapped in after
+                # these checks is skipped too (_open_checked).
+                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_WHOLE_FILE_BYTES:
+                    continue
+                data = _read_checked(workspace, f, str(f), MAX_WHOLE_FILE_BYTES + 1)
+            except (OSError, ToolError):
+                continue
+            if len(data) > MAX_WHOLE_FILE_BYTES:       # it grew after the stat
+                continue
+            text = data.decode("utf-8", "replace")
             if "\x00" in text[:1024]:
                 continue               # binary
             rel = f.relative_to(workspace).as_posix()
@@ -521,7 +778,7 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
                 break
         return "\n".join(out) or "(empty)"
 
-    return {
+    tools = {
         "retrieve_context": (
             ToolSpec(
                 "retrieve_context",
@@ -619,6 +876,9 @@ def default_tools(workspace: Path, sandbox=None) -> dict[str, tuple[ToolSpec, "c
             list_dir,
         ),
     }
+    if not retrieval:
+        del tools["retrieve_context"]
+    return tools
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -635,7 +895,7 @@ def run_test_suite(workspace: str | Path, sandbox=None,
     after its last edit, or that they passed. The orchestrator calls this
     before the Planner (baseline) and after the Coder (verification), and
     compares the two, so a PR can carry evidence the agent did not write
-    (plan2.md goal G8; §5 step 8 of the audit workflow).
+    (docs/workflow_webhook_to_pr.md, Stages 3b and 6b).
 
     Exit-code conventions follow pytest: 0 = all passed, 5 = no tests
     collected. A timeout or launch failure returns -1 with the reason in the
@@ -646,8 +906,16 @@ def run_test_suite(workspace: str | Path, sandbox=None,
     if sandbox is not None:
         try:
             raw = sandbox.run_tests(None, timeout_s=timeout)
-            # Sandbox output format: "exit code: N\n<output>"
+            # Sandbox output format: "exit code: N\n<output>", with a
+            # "TIMED OUT — " prefix when its time limit killed the run (exit
+            # code 124 or 137 after the whole limit; a run the kernel killed
+            # sooner, out of memory say, keeps its 137 as a failed suite). A
+            # run that never finished says nothing about the suite, so it is
+            # -1, the same as a host-side timeout: for the baseline that
+            # means no baseline to compare against, not a red one.
             first, _, rest = raw.partition("\n")
+            if first.startswith("TIMED OUT"):
+                return (-1, f"verification run timed out after {timeout}s\n{rest}")
             m = re.search(r"exit code:\s*(-?\d+)", first)
             return (int(m.group(1)) if m else -1, rest)
         except Exception as e:
@@ -659,17 +927,15 @@ def run_test_suite(workspace: str | Path, sandbox=None,
     python = str(ws_python) if ws_python.exists() else sys.executable
 
     try:
-        proc = subprocess.run(
-            [python, "-m", "pytest", "-q", str(workspace)],
-            cwd=str(workspace), capture_output=True, text=True,
-            timeout=timeout, env=_scrubbed_env(),
-        )
+        # Scrubbed environment, own session, group killed at the end, as for
+        # the run_tests tool (_run_host_tests).
+        returncode, out = _run_host_tests([python, "-m", "pytest", "-q", str(workspace)],
+                                          workspace, timeout)
     except subprocess.TimeoutExpired:
         return (-1, f"verification run timed out after {timeout}s")
     except (FileNotFoundError, OSError) as e:
         return (-1, f"could not launch pytest for verification: {e}")
-    out = _tail((proc.stdout or "") + (proc.stderr or ""), MAX_TOOL_RESULT_CHARS)
-    return (proc.returncode, out)
+    return (returncode, _tail(out, MAX_TOOL_RESULT_CHARS))
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -715,6 +981,7 @@ class ReActAgent:
         auto_index: bool = False,
         sandbox=None,
         on_model_switch=None,
+        retrieval: bool = True,
     ) -> None:
         self.workspace = Path(workspace).resolve()
         if not self.workspace.is_dir():
@@ -730,9 +997,13 @@ class ReActAgent:
         self.on_model_switch = on_model_switch
         self.provider = provider or get_provider_for_role("coder")
         self.budget = budget or Budget()
-        self.system = system or DEFAULT_SYSTEM
+        # retrieval=False builds a Coder with no semantic retrieval at all: no
+        # retrieve_context tool, no prompt line pointing at it, no re-index on
+        # edit (default_tools). Explicit `system` / `tools` still win.
+        self.system = system or (DEFAULT_SYSTEM if retrieval else NO_RETRIEVAL_SYSTEM)
         self.max_output_tokens = max_output_tokens
-        self.tools = tools or default_tools(self.workspace, sandbox=sandbox)
+        self.tools = tools or default_tools(self.workspace, sandbox=sandbox,
+                                            retrieval=retrieval)
         self._specs = [spec for spec, _ in self.tools.values()]
         # auto_index: parse + embed the workspace (local sentence-transformers
         # model) into ChromaDB before the run, so retrieve_context has data.
@@ -741,8 +1012,11 @@ class ReActAgent:
         # if it edits a file not in this list.  Non-blocking — the edit still
         # proceeds, but the deviation is visible in the step trace.
         self._files_to_touch: list[str] | None = None
-        # Edits outside files_to_touch, in order. Surfaced to the model, the
-        # step trace, the Reviewer, and the PR body (plan2.md §22 F12).
+        # Edits outside files_to_touch, in order, recorded when the edit_file
+        # call is dispatched (so a failed edit is recorded too). The
+        # orchestrator lists them in the PR body; a successful edit also gets
+        # a [PLAN DEVIATION] note on its result, which is how the model and
+        # the step trace see it.
         self.plan_deviations: list[str] = []
         # Most recent run_tests output, at full length. The step trace clips
         # tool results to 300 chars, which is too short to review against, so
@@ -798,7 +1072,7 @@ class ReActAgent:
         Paths are compared after resolving them against the workspace, because
         the Planner writes "src/parser.py" while the model may pass
         "./src/parser.py" or an absolute path — a plain string comparison flags
-        all three as deviations and the guardrail cries wolf (plan2.md §22 F12).
+        all three as deviations and the guardrail cries wolf.
 
         Resolution alone is not enough. The Planner can also name a file with a
         LEADING prefix that isn't part of the repo-relative path — "repo/x.py"
@@ -880,10 +1154,10 @@ class ReActAgent:
             if call.name == "run_tests":
                 self.last_test_output = content
             if deviation:
-                # Surface the deviation to the model AND into the step trace, so
-                # it is visible to the Reviewer and in the PR — the plan says the
-                # Coder "must flag this back rather than silently doing it", and
-                # a log line reaches nobody (plan2.md §22 F12).
+                # Surface the deviation to the model AND into the step trace
+                # (plan_deviations, recorded above, feeds the PR body) — the
+                # guardrail's job is to flag scope creep back rather than let
+                # it pass silently, and a log line reaches nobody.
                 content = f"{content}\n\n[PLAN DEVIATION] {deviation}"
             return (content, False)
         except ToolError as e:
@@ -929,9 +1203,9 @@ class ReActAgent:
             except ProviderError as e:
                 # Don't discard the run over a provider outage. The message
                 # history and the edits already on disk are real work — a run
-                # that dies at step 8 has spent real money and produced nothing
-                # (plan2.md §22 F25). Swap to a fallback model once and carry
-                # on with the same conversation.
+                # that dies at step 8 has spent real money and produced nothing.
+                # Swap to a fallback model once and carry on with the same
+                # conversation.
                 if self._switch_to_fallback(e):
                     continue
                 log.error("provider error: %s", e)
@@ -1117,7 +1391,7 @@ class ReActAgent:
         # on marker lengths. The previous implementation subtracted a fixed
         # marker length from an offset that may have been found with a marker of
         # a different length, which could run backwards past the start of the
-        # section — and it assumed Red always preceded Green (plan2.md §22 F14).
+        # section — and it assumed Red always preceded Green.
         matches = [
             (m.start(), m.end(), m.group("kind").lower())
             for m in _EVIDENCE_HEADING_RE.finditer(final_text)
@@ -1206,8 +1480,9 @@ def _main(argv: list[str]) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
-    # Optional hardened sandbox for test execution. Started once, reused for the
-    # whole run (DECISION D6), torn down in the finally.
+    # Optional hardened sandbox for test execution. Started once and reused for
+    # the whole run — a container start costs a second or two, and a run may
+    # call run_tests many times — then torn down in the finally.
     sandbox = None
     if args.sandbox:
         try:

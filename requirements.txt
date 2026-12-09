@@ -1,11 +1,11 @@
-# Pinned to exact versions (plan2.md §22 F16).
+# Pinned to exact versions.
 #
 # Everything here was previously unpinned, so two builds of the same commit could
 # resolve different dependency versions — a reproducibility problem that becomes
 # a deployment problem the moment images are built in CI rather than on your
-# laptop (§21 Phase 1). The versions below are the set this project is known to
-# work on, captured 2026-07-30 on Python 3.12 (matching the 3.12-slim-bookworm
-# base used by all three Dockerfiles).
+# laptop. The versions below are the set this project is known to work on,
+# captured 2026-07-30 on Python 3.12 (matching the 3.12-slim-bookworm base used
+# by all three Dockerfiles).
 #
 # To upgrade deliberately:
 #     pip install -U <pkg> && pip show <pkg>   # then update the pin below
@@ -13,7 +13,7 @@
 #     for m in agent.schemas agent.planner agent.reviewer agent.loop \
 #              agent.github db.models workers.tasks app.main; do python -m $m; done
 
-# --- Week 1: codebase understanding ---
+# --- Codebase understanding ---
 tree-sitter==0.26.0
 tree-sitter-python==0.25.0
 # Optional grammars for multi-language chunking (agent/languages.py). Each is
@@ -31,12 +31,11 @@ tree-sitter-ruby==0.23.1
 sentence-transformers==5.6.0   # local embeddings — no API cost, no network
 chromadb==1.5.9
 
-# --- Week 3: ReAct loop + LLM providers ---
+# --- ReAct loop + LLM providers ---
 # The agent is provider-pluggable (see docs/llm-provider-abstraction.md).
 # Both SDKs are listed so either LLM_PROVIDER works out of the box. Which MODEL
 # is used comes from .env (LLM_MODEL / PLANNER_MODEL / REVIEWER_MODEL) and is
-# deliberately not restated here — duplicated model names go stale
-# (plan2.md §6.6, DECISION D20).
+# deliberately not restated here — duplicated model names go stale.
 anthropic==0.116.0             # LLM_PROVIDER=anthropic
 google-genai==2.10.0           # LLM_PROVIDER=gemini
 python-dotenv==1.2.2           # loads .env into os.environ
@@ -52,16 +51,16 @@ pytest==9.1.1                  # the agent's run_tests tool, and tests/
 # stdlib (urllib), and git operations shell out to the `git` CLI. It only needs
 # `git` on PATH and GITHUB_TOKEN in the environment for live calls.
 
-# --- M1: Queue & workers ---
+# --- Queue & workers ---
 celery==5.6.3
 redis==8.0.1
 
-# --- M3: API gateway ---
+# --- API gateway ---
 fastapi==0.139.0
 uvicorn[standard]==0.50.2
 httpx==0.28.1                  # FastAPI's TestClient, used by the self-tests
 
-# --- M4: Persistence & idempotency ---
+# --- Persistence & idempotency ---
 sqlalchemy==2.0.51
 alembic==1.18.5
 psycopg2-binary==2.9.12        # PostgreSQL driver

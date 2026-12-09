@@ -1,6 +1,6 @@
 """
 tests/test_agent_quality.py
-Tests for the quality-tier findings — plan2.md §22 F9, F12, F13, F14, F15 (M10/M11).
+Tests for quality fixes in the Coder, the Reviewer and the vector index.
 
 These cover behaviour that was not *wrong* so much as useless: a guardrail that
 could not match a path, evidence parsing that broke on reordering, a reviewer
@@ -18,7 +18,7 @@ from agent.reviewer import build_feedback_task
 from agent.schemas import PlannerOutput, ReviewerOutput
 
 
-# ── F14: Red/Green evidence extraction ───────────────────────────────────────
+# ── Red/Green evidence extraction ────────────────────────────────────────────
 
 @pytest.mark.parametrize("text,red,green", [
     # The ordinary case.
@@ -40,16 +40,16 @@ from agent.schemas import PlannerOutput, ReviewerOutput
     ("", "", ""),
 ])
 def test_extract_test_evidence_is_robust(text, red, green):
-    """F14: marker-length arithmetic could run backwards or past the section."""
+    """The old marker-length arithmetic could run backwards or past the section."""
     evidence = ReActAgent.extract_test_evidence(text)
     assert evidence["red"] == red
     assert evidence["green"] == green
 
 
-# ── F12: the files_to_touch guardrail ────────────────────────────────────────
+# ── the files_to_touch guardrail ─────────────────────────────────────────────
 
 def test_guardrail_does_not_fire_on_equivalent_paths(tmp_path):
-    """F12: 'src/a.py', './src/a.py' and an absolute path are the same file."""
+    """'src/a.py', './src/a.py' and an absolute path are the same file."""
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.py").write_text("x = 1\n")
 
@@ -84,7 +84,7 @@ def test_guardrail_is_inert_without_a_plan(tmp_path):
 
 
 def test_plan_deviation_reaches_the_pr_body(pipeline):
-    """F12: a log.warning reaches nobody; the reviewer and PR must see it."""
+    """A log.warning reaches nobody; the reviewer and PR must see it."""
     # The plan does NOT list the test file the Coder creates.
     result, cap = pipeline(planner_files=["paginate.py"])
 
@@ -94,10 +94,10 @@ def test_plan_deviation_reaches_the_pr_body(pipeline):
     assert "tests/test_paginate.py" in body
 
 
-# ── F15: a failed review must not look like an approval ──────────────────────
+# ── a failed review must not look like an approval ───────────────────────────
 
 def test_unavailable_review_is_flagged_in_the_pr(pipeline):
-    """F15: the Reviewer fails open, so 'approve' alone is not evidence."""
+    """The Reviewer fails open, so 'approve' alone is not evidence."""
     result, cap = pipeline(reviewer_unavailable=True)
 
     assert result["pr_url"] == pipeline.PR_URL, \
@@ -126,10 +126,10 @@ def test_reviewer_parse_failure_marks_review_unavailable():
     assert good.was_reviewed
 
 
-# ── F13: the Coder must remember its own prior work ──────────────────────────
+# ── the Coder must remember its own prior work ───────────────────────────────
 
 def test_feedback_task_carries_the_prior_diff():
-    """F13: the re-run starts from an empty history and re-derives everything."""
+    """The re-run starts from an empty history and would re-derive everything."""
     plan = PlannerOutput(understanding="u", plan_steps=["s"])
     review = ReviewerOutput(verdict="request_changes", concerns=["handle empty input"])
 
@@ -146,10 +146,10 @@ def test_feedback_task_carries_the_prior_diff():
         "the Coder is not told its earlier edits are already on disk"
 
 
-# ── F9: the vector index must not leak ───────────────────────────────────────
+# ── the vector index must not leak ───────────────────────────────────────────
 
 def test_vector_index_is_dropped_on_cleanup(pipeline):
-    """F9: each run indexes a unique path; without cleanup they accumulate."""
+    """Each run indexes a unique path; without cleanup they accumulate."""
     _, cap = pipeline()
 
     assert cap["dropped_index"], \

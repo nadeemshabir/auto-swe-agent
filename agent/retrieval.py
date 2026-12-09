@@ -1,16 +1,17 @@
 """
 agent/retrieval.py
-Week 1: Codebase understanding engine.
+Codebase understanding engine.
 
 Pipeline:
-    walk_py_files  ──▶  parse_file  ──▶  embed_many  ──▶  index_repo (ChromaDB)
-                                                                │
-                                            retrieve  ◀─────────┘
-                                                │
-                                                ▼
-                                        assemble_context  (token-budgeted)
+    walk_source_files ──▶ parse_file ──▶ embed_many ──▶ index_repo (ChromaDB)
+                                                              │
+                                          retrieve  ◀─────────┘
+                                              │
+                                              ▼
+                                      assemble_context  (token-budgeted)
 
-Also: build_call_graph for who-calls-what static analysis.
+Also: build_call_graph for who-calls-what static analysis (Python only; it
+walks with walk_py_files).
 
 Note: token accounting here uses a provider-neutral local estimate
 (see count_tokens). This module deliberately does NOT depend on any single
@@ -39,15 +40,17 @@ log = logging.getLogger("agent.retrieval")
 # Paths: the embedding cache is env-overridable (EMBEDDING_CACHE_DIR) so a
 # deployment can point it at a persistent volume; the default is anchored to
 # this file, not the CWD, so dev runs are stable no matter where the process is
-# launched from. The directory is created lazily on first use — importing this
-# module must have no filesystem side effects.
+# launched from. An empty value counts as unset (a deployment can hand the
+# variable over blank), so it can never turn into Path('') and scatter cache
+# files over the working directory. The directory is created lazily on first
+# use — importing this module must have no filesystem side effects.
 #
 # There is deliberately no CHROMA_DIR: the vector store is in-memory only.
 # See get_collection() for why.
 # ───────────────────────────────────────────────────────────────────────────
 
 BASE_DIR   = Path(__file__).resolve().parent
-CACHE_DIR  = Path(os.getenv('EMBEDDING_CACHE_DIR', str(BASE_DIR / '.embedding_cache')))
+CACHE_DIR  = Path(os.getenv('EMBEDDING_CACHE_DIR') or str(BASE_DIR / '.embedding_cache'))
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -57,23 +60,42 @@ CACHE_DIR  = Path(os.getenv('EMBEDDING_CACHE_DIR', str(BASE_DIR / '.embedding_ca
 PY_LANGUAGE = Language(tree_sitter_python.language())
 PY_PARSER   = Parser(PY_LANGUAGE)
 
-# The embedder is configurable (audit follow-up, master-plan §2): MiniLM is a
-# general *text* model; code-trained embedders (e.g. 'nomic-ai/nomic-embed-code',
-# 'voyageai' via API, 'Salesforce/SFR-Embedding-Code-400M_R') measure better on
-# code-retrieval benchmarks like CoIR. The cache key includes the model name
-# (see chunk_hash), so switching models can never serve stale vectors — but
-# note every published embedder still degrades on meaningless identifiers,
-# which is why the repo map and search_code exist alongside this.
+# The embedder is configurable through EMBED_MODEL; which model to use and how
+# to switch are covered in docs/retrieval.md#embedding-model. MiniLM is a
+# general *text* model; code-trained embedders score higher on published
+# code-retrieval benchmarks such as CoIR. Some models (jina-embeddings-v2-base-
+# code among them) ship their own modelling code and load as designed only with
+# EMBED_TRUST_REMOTE_CODE=true; without it get_embedder refuses them (see
+# _refusal and the settings below). The cache key includes
+# the model name (see chunk_hash), so switching models can never serve stale
+# vectors — but robustness research (CLARC, ICLR 2026) found that every code
+# embedder it tested, code-trained ones included, degrades sharply when
+# identifiers are anonymized, which is why the repo map and search_code exist
+# alongside this.
 EMBED_MODEL_NAME = os.getenv('EMBED_MODEL', 'all-MiniLM-L6-v2')
 # max sequence length of the default model ~256 tokens; override alongside
 # EMBED_MODEL when the chosen model reads longer inputs.
 
 # The embedder silently truncates anything longer than this; chunks past the
-# limit are searchable only by their first ~256 tokens (future-goals.md §2.3).
+# limit are searchable only by their first ~256 tokens (docs/retrieval.md).
 # Used to flag oversized chunks at index time so the failure stops being silent.
 EMBED_TOKEN_LIMIT = int(os.getenv('EMBED_TOKEN_LIMIT', '256'))
 
-# Optional relevance floor (future-goals.md §2.4): with no floor, retrieve()
+# EMBED_TRUST_REMOTE_CODE (default off) passes trust_remote_code=True to
+# SentenceTransformer, which then downloads the model's Python modelling code
+# from the Hugging Face Hub and executes it in this process — the worker, with
+# every credential it holds within reach. Turn it on only for a model whose code
+# you have reviewed, and pin EMBED_MODEL_REVISION to a commit sha so that code
+# cannot change under you. The pin covers the model's own repository only: when
+# the model's config takes its code from another repository (jina-embeddings-
+# v2-base-code's comes from jinaai/jina-bert-v2-qk-post-norm), transformers
+# fetches it from that repository's default branch, unpinned
+# (docs/retrieval.md#how-to-switch). Both settings reach SentenceTransformer
+# only when set, so the default load is a plain SentenceTransformer(name).
+EMBED_TRUST_REMOTE_CODE = os.getenv('EMBED_TRUST_REMOTE_CODE', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
+EMBED_MODEL_REVISION = os.getenv('EMBED_MODEL_REVISION', '').strip() or None
+
+# Optional relevance floor (docs/retrieval.md): with no floor, retrieve()
 # always returns k chunks even when nothing is relevant, and the junk is packed
 # into the prompt indistinguishably from a real hit. Set RETRIEVAL_MAX_DISTANCE
 # to drop hits beyond that distance, making "nothing matched" expressible.
@@ -89,23 +111,77 @@ def _max_distance_from_env() -> float | None:
         log.warning("ignoring invalid RETRIEVAL_MAX_DISTANCE=%r", raw)
         return None
 
+def _embedder_kwargs() -> dict:
+    """Extra SentenceTransformer arguments: only the settings that are set."""
+    kwargs = {}
+    if EMBED_TRUST_REMOTE_CODE:
+        kwargs['trust_remote_code'] = True
+    if EMBED_MODEL_REVISION:
+        kwargs['revision'] = EMBED_MODEL_REVISION
+    return kwargs
+
+
+def _refusal(model) -> str | None:
+    """Why the loaded `model` must not be used, or None when it may.
+
+    A model that ships its own modelling code names it in its config's
+    auto_map. When the config's model_type is one transformers knows too —
+    jina-embeddings-v2-base-code says 'bert' — loading without
+    trust_remote_code does not fail: transformers builds its own class for
+    that type and randomly initialises the weights the checkpoint lacks (for
+    Jina, the feed-forward layers and the position embeddings). The vectors
+    are meaningless, yet they would be cached and reported under the model's
+    name. Refusing makes indexing fail loudly instead; a run then carries on
+    without the semantic layer."""
+    config = getattr(getattr(model, 'transformers_model', None), 'config', None)
+    if EMBED_TRUST_REMOTE_CODE or not getattr(config, 'auto_map', None):
+        return None
+    return (
+        f"embedding model {EMBED_MODEL_NAME!r} ships its own modelling code "
+        f"(auto_map in its config) but EMBED_TRUST_REMOTE_CODE is off, so "
+        f"transformers built its own architecture for the model type instead, "
+        f"with any weights the checkpoint lacks randomly initialised; review "
+        f"that code and set EMBED_TRUST_REMOTE_CODE=true, or choose another model"
+    )
+
+
 _EMB_MODEL = None
+_EMB_REFUSAL = None   # set once _refusal() rejects the loaded model
 def get_embedder():
-    """Load the embedding model on first call, reuse afterwards."""
-    global _EMB_MODEL
+    """Load the embedding model on first call, reuse afterwards.
+
+    A refusal is final for the process: the settings are read at import, so
+    another load would only end the same way, and index_repo embeds file by
+    file, so each file would otherwise load the whole model again."""
+    global _EMB_MODEL, _EMB_REFUSAL
+    if _EMB_REFUSAL:
+        raise RuntimeError(_EMB_REFUSAL)
     if _EMB_MODEL is None:
         log.info("Loading embedding model %s (first run downloads ~80MB)...", EMBED_MODEL_NAME)
+        kwargs = _embedder_kwargs()
+        if kwargs.get('trust_remote_code'):
+            log.warning(
+                "EMBED_TRUST_REMOTE_CODE is on: loading %s executes modelling "
+                "code from the Hugging Face Hub in this process (%s)",
+                EMBED_MODEL_NAME,
+                f"model revision {EMBED_MODEL_REVISION}" if EMBED_MODEL_REVISION
+                else "unpinned: set EMBED_MODEL_REVISION",
+            )
         try:
-            _EMB_MODEL = SentenceTransformer(EMBED_MODEL_NAME)
+            model = SentenceTransformer(EMBED_MODEL_NAME, **kwargs)
         except Exception as e:  # download/network/model-load failure
             raise RuntimeError(
                 f"failed to load embedding model {EMBED_MODEL_NAME!r}: {e}"
             ) from e
+        _EMB_REFUSAL = _refusal(model)
+        if _EMB_REFUSAL:
+            raise RuntimeError(_EMB_REFUSAL)
+        _EMB_MODEL = model
     return _EMB_MODEL
 
 # ChromaDB — IN-MEMORY only, opened lazily on first use.
 #
-# Why ephemeral rather than persisted to disk (plan2.md §16 D19, §22 F9):
+# Why ephemeral rather than persisted to disk (see also docs/retrieval.md):
 #
 #   • Nothing useful ever survived a run anyway. Each run clones into a fresh
 #     workspace (${WORKSPACE_ROOT}/${run_id}/repo), indexes it under that
@@ -117,7 +193,7 @@ def get_embedder():
 #   • Two Celery workers in one container sharing an on-disk store is
 #     file-contention risk for no benefit.
 #   • It removes a deployment concern before it exists: no persistent volume
-#     to provision for the vector store in Azure (§21 Phase 2).
+#     to provision for the vector store in Azure.
 #
 # What still makes re-indexing cheap is the EMBEDDING CACHE (CACHE_DIR), which
 # is keyed by content hash and IS persisted — unchanged files skip the model
@@ -128,7 +204,7 @@ def get_embedder():
 # manual CLI use must pass --auto-index.
 #
 # Opening the client lazily (not at import) keeps importing this module free of
-# side effects and startup cost — see §17 M2.
+# side effects and startup cost.
 _CHROMA_CLIENT = None
 _COLLECTION = None
 
@@ -159,7 +235,7 @@ def count_tokens(text: str) -> int:
 
 
 # ───────────────────────────────────────────────────────────────────────────
-# — walk + parse
+# Walk + parse
 # ───────────────────────────────────────────────────────────────────────────
 
 # Junk folders never worth indexing, shared by walk_py_files and
@@ -181,6 +257,23 @@ SKIP_NAMES = {
 }
 
 
+def _inside(path: str, root_real: str) -> bool:
+    """True when `path` is a regular file that resolves inside `root_real`
+    (an os.path.realpath). False for a symlink: git stores symlinks and code
+    that ran in the workspace can make them, so one can point at any file the
+    worker can read, and the Coder's read_file refuses it. os.walk does not
+    follow symlinked directories; the walkers skip symlinked files the same
+    way. A link to another file in the repo adds nothing: that file is
+    walked under its own path (unless it sits in a skipped directory).
+    False too for a FIFO or other special file, which code that ran in the
+    workspace can make (git cannot store one): opening a FIFO blocks until
+    something writes to it."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        return False
+    real = os.path.realpath(path)
+    return real == root_real or real.startswith(root_real.rstrip(os.sep) + os.sep)
+
+
 def walk_py_files(root: str):
     """Yield paths of every .py file under `root`, skipping junk folders.
 
@@ -191,7 +284,11 @@ def walk_py_files(root: str):
        Python virtual environment, regardless of its name (e.g. `myenv`,
        `.venv2`, `py312`). This catches custom-named venvs that the static
        list cannot anticipate.
+
+    Symlinks, special files such as a FIFO, and anything that resolves
+    outside `root`, are skipped (_inside).
     """
+    root_real = os.path.realpath(root)
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
             d for d in dirnames
@@ -201,8 +298,9 @@ def walk_py_files(root: str):
             and not os.path.exists(os.path.join(dirpath, d, 'pyvenv.cfg'))
         ]
         for fname in filenames:
-            if fname.endswith('.py'):
-                yield os.path.join(dirpath, fname)
+            fpath = os.path.join(dirpath, fname)
+            if fname.endswith('.py') and _inside(fpath, root_real):
+                yield fpath
 
 
 def walk_source_files(root: str):
@@ -210,9 +308,10 @@ def walk_source_files(root: str):
     extension `agent.languages` has a pinned grammar for (JS/TS, Go, Java,
     Rust, C/C++, Ruby …).
 
-    Same two-layer junk-folder skipping as walk_py_files. Falls back to
-    Python-only when no extra grammars are installed, so a slim install keeps
-    working exactly as before (master-plan §5, multi-language).
+    Same two-layer junk-folder skipping as walk_py_files, and the same
+    symlink guard (_inside). Falls back to Python only when no extra grammars
+    are installed (or agent.languages cannot be imported), so a slim install
+    still indexes Python.
     """
     try:
         from agent.languages import supported_extensions
@@ -222,6 +321,7 @@ def walk_source_files(root: str):
         extra = set()
 
     wanted = {'.py'} | extra
+    root_real = os.path.realpath(root)
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
             d for d in dirnames
@@ -229,8 +329,9 @@ def walk_source_files(root: str):
             and not os.path.exists(os.path.join(dirpath, d, 'pyvenv.cfg'))
         ]
         for fname in sorted(filenames):
-            if os.path.splitext(fname)[1].lower() in wanted:
-                yield os.path.join(dirpath, fname)
+            fpath = os.path.join(dirpath, fname)
+            if os.path.splitext(fname)[1].lower() in wanted and _inside(fpath, root_real):
+                yield fpath
 
 
 def _unwrap(node):
@@ -261,7 +362,8 @@ def parse_file(path: str) -> list[dict]:
     (decorator unwrapping, class-header extraction, grouped constants), and
     every other supported extension goes to `agent.languages`, which emits the
     identical chunk schema from a declarative tree-sitter registry. Files in
-    unsupported languages yield [] (master-plan §5, multi-language).
+    unsupported languages yield [] (docs/retrieval.md lists the supported
+    ones).
     """
     if not path.endswith('.py'):
         try:
@@ -287,8 +389,9 @@ def _parse_python_file(path: str) -> list[dict]:
     registries) are emitted as 'constants' chunks, with CONSECUTIVE assignments
     grouped into one chunk so the index is not flooded with one-liners. They
     were previously not indexed at all, which made every module-level constant
-    invisible to search (future-goals.md §2.2 — the one measured exact-name
-    MISS, `MAX_REVIEW_ROUNDS`, was this).
+    invisible to search: the one exact-name MISS that
+    eval/probe_retrieval_scale.py measured, `MAX_REVIEW_ROUNDS`, was this
+    (docs/evaluation.md#retrieval-probes).
     """
     try:
         with open(path, 'rb') as f:
@@ -304,7 +407,7 @@ def _parse_python_file(path: str) -> list[dict]:
     chunks = []
 
     # Accumulator for a run of consecutive top-level assignments: grouped into
-    # one 'constants' chunk per contiguous block (§2.2).
+    # one 'constants' chunk per contiguous block.
     const_nodes: list = []
     const_names: list[str] = []
 
@@ -433,13 +536,29 @@ def _parse_python_file(path: str) -> list[dict]:
 
 
 # ───────────────────────────────────────────────────────────────────────────
-#— embed with disk cache (batched)
+# Embed with disk cache (batched)
 # ───────────────────────────────────────────────────────────────────────────
 
+def _embedder_id() -> str:
+    """What produces the vectors, for the cache key: the model name, plus the
+    revision pin and the remote-code flag when they are set. Both can change
+    the vectors for the same name — a revision can carry other weights, and
+    without trust_remote_code transformers may build the library's own
+    architecture for the model type instead of the model's code. With neither
+    set this is the bare name, so existing cache entries keep their keys."""
+    ident = EMBED_MODEL_NAME
+    if EMBED_MODEL_REVISION:
+        ident += f"@{EMBED_MODEL_REVISION}"
+    if EMBED_TRUST_REMOTE_CODE:
+        ident += "+trust_remote_code"
+    return ident
+
+
 def chunk_hash(code: str) -> str:
-    """SHA1 of (embedder, chunk text) — the cache key. Including the model
-    name means switching embedders never returns stale vectors."""
-    return hashlib.sha1(f"{EMBED_MODEL_NAME}\0{code}".encode()).hexdigest()
+    """SHA1 of (embedder, chunk text) — the cache key. Including the
+    embedder's identity (_embedder_id) means switching embedders never
+    returns stale vectors."""
+    return hashlib.sha1(f"{_embedder_id()}\0{code}".encode()).hexdigest()
 
 
 def embed_many(codes: list[str]) -> list[list[float]]:
@@ -488,7 +607,7 @@ def embed_chunk(code: str) -> list[float]:
 
 
 # ───────────────────────────────────────────────────────────────────────────
-#  — index into ChromaDB
+# Index into ChromaDB
 # ───────────────────────────────────────────────────────────────────────────
 
 def drop_repo(root: str) -> bool:
@@ -496,9 +615,9 @@ def drop_repo(root: str) -> bool:
 
     Still needed even though the store is in-memory (see get_collection): a
     Celery worker process is long-lived and handles many runs, so without this
-    the collection would grow with every issue until the process recycled
-    (plan2.md §22 F9). Ephemeral storage bounds the leak to one process's
-    lifetime; this bounds it to one run.
+    the collection would grow with every issue until the process recycled.
+    Ephemeral storage bounds the leak to one process's lifetime; this bounds it
+    to one run.
 
     Called from the orchestrator's cleanup. Best-effort: a failure here must
     never fail a run that has already produced a PR. Returns True on success.
@@ -526,8 +645,8 @@ def _index_one_file(collection, fpath: str, root: str) -> int:
 
     # Flag chunks past the embedder's sequence limit: they are embedded on
     # their first ~EMBED_TOKEN_LIMIT tokens only, so their tail is invisible
-    # to search. The flag makes the failure visible at index time and
-    # queryable later (future-goals.md §2.3).
+    # to search. The flag makes the failure visible at index time (the
+    # warning below) and queryable later (the `truncated_embed` metadata).
     oversized = [c['name'] for c in chunks
                  if count_tokens(c['code']) > EMBED_TOKEN_LIMIT]
     if oversized:
@@ -564,9 +683,9 @@ def index_file(fpath: str, root: str) -> int:
     Called by the Coder's edit_file tool after a successful edit, so the
     vector index tracks the working tree instead of the clone-time snapshot —
     without this, a run that creates or rewrites files retrieves stale code
-    for the rest of the run. Only .py files are indexed; anything else is a
-    cheap no-op. Raises on parse/embed/Chroma failure; callers treat that as
-    best-effort."""
+    for the rest of the run. Only files whose language can be chunked are
+    indexed (see _is_indexable); anything else is a cheap no-op. Raises on
+    parse/embed/Chroma failure; callers treat that as best-effort."""
     fpath = os.path.abspath(fpath)
     if not _is_indexable(fpath):
         return 0
@@ -630,7 +749,7 @@ def index_repo(root: str):
 
 
 # ───────────────────────────────────────────────────────────────────────────
-#  — retrieve top-K relevant chunks for a query
+# Retrieve top-K relevant chunks for a query
 # ───────────────────────────────────────────────────────────────────────────
 
 def _is_test_chunk(meta: dict) -> bool:
@@ -649,10 +768,11 @@ def _deprioritize_tests(hits: list[dict], k: int) -> list[dict]:
     then cut to k.
 
     Tests describe behaviour in natural language, so they embed beautifully and
-    crowd out the implementation the agent actually needs to edit — measured:
-    4 of the top 5 hits for a behavioural query were test functions
-    (future-goals.md §2.5). Ranking *within* each group is preserved, so a test
-    chunk still surfaces when little else matches.
+    crowd out the implementation the agent actually needs to edit — measured
+    with eval/probe_retrieval_scale.py: 4 of the top 5 hits for a behavioural
+    query were test functions (docs/evaluation.md#retrieval-probes). Ranking
+    *within* each group is preserved, so a test chunk still surfaces when
+    little else matches.
     """
     impl = [h for h in hits if not _is_test_chunk(h.get('metadata') or {})]
     tests = [h for h in hits if _is_test_chunk(h.get('metadata') or {})]
@@ -669,7 +789,7 @@ def retrieve(query: str, repo: str | None = None, k: int = 5,
     Returns [] on an empty query, when nothing clears the floor, or on any
     retrieval failure (logged). An empty result is meaningful: it tells the
     caller "nothing relevant was found" instead of handing back confident junk
-    (future-goals.md §2.4)."""
+    (docs/retrieval.md)."""
     if not query or not str(query).strip():
         return []
 
@@ -707,7 +827,7 @@ def retrieve(query: str, repo: str | None = None, k: int = 5,
 
 
 # ───────────────────────────────────────────────────────────────────────────
-#— call graph (who calls what) using Python's built-in ast module
+# Call graph (who calls what) using Python's built-in ast module
 # ───────────────────────────────────────────────────────────────────────────
 
 def build_call_graph(root: str) -> dict[str, set[str]]:
@@ -741,7 +861,7 @@ def build_call_graph(root: str) -> dict[str, set[str]]:
 
 
 # ───────────────────────────────────────────────────────────────────────────
-# — context assembler: pack top-K chunks under a token budget
+# Context assembler: pack top-K chunks under a token budget
 # ───────────────────────────────────────────────────────────────────────────
 
 def assemble_context(query: str, repo: str = None, k: int = 10, token_budget: int = 4000) -> str:
@@ -755,7 +875,7 @@ def assemble_context(query: str, repo: str = None, k: int = 10, token_budget: in
     so it copies the shape it sees into `files_to_touch`. Handed
     `/var/agent/workspaces/<uuid>/repo/calculator.py`, it emitted
     "repo/calculator.py" — which then resolved one level below the workspace and
-    made every single edit look like it was outside the plan (plan2.md §22 F12).
+    made every single edit look like it was outside the plan.
 
     Relative paths are also what the Coder's edit_file takes, so this keeps one
     spelling of a path across all three agents — and keeps a throwaway workspace

@@ -2,15 +2,15 @@
 db/models.py
 SQLAlchemy ORM models — the system of record for all agent activity.
 
-Tables defined here match plan2.md §7.1:
+Tables defined here:
 
     runs           — one row per issue run (status, cost, PR link, etc.)
     run_steps      — one row per ReAct step (tool calls, tokens, model text)
     webhook_events — dedupe + audit of every GitHub webhook received
 
-The `runs` table has a unique constraint on (repo, issue_number) to enforce
-idempotency: re-processing the same issue updates the existing row instead
-of creating a duplicate (plan2.md §5, G6).
+The `runs` table is append-only. Idempotency comes from a partial unique
+index on (repo, issue_number) over status='running': at most one ACTIVE run
+per issue, while re-running an issue inserts a new row and keeps the old one.
 
 Offline self-test:
     python -m db.models
@@ -58,11 +58,11 @@ def _utcnow() -> datetime:
 class Run(Base):
     """One row per autonomous agent run.
 
-    **Append-only** (plan2.md §16 D16): re-running an issue inserts a NEW row and
-    keeps the old one, so a run's history survives. The table previously carried
-    a unique constraint on (repo, issue_number), which meant only one run per
-    issue could ever exist — re-running destroyed the audit trail the whole
-    persistence layer exists to provide (§22 F10).
+    **Append-only**: re-running an issue inserts a NEW row and keeps the old
+    one, so a run's history survives. The table previously carried a unique
+    constraint on (repo, issue_number), which meant only one run per issue
+    could ever exist — re-running destroyed the run history the whole
+    persistence layer exists to provide.
 
     Idempotency is instead enforced by a *partial* unique index over
     (repo, issue_number) restricted to status='running': at most one ACTIVE run
@@ -70,11 +70,41 @@ class Run(Base):
     two workers racing on the same issue cannot both start — the loser gets an
     IntegrityError and stands down, with no application-level lock needed.
 
-    Statuses:
-        queued, running, completed, no_changes, refused, max_steps,
-        token_budget, usd_budget, max_tokens, provider_error, sandbox_error,
-        github_error, index_error, error, skipped_duplicate,
-        stale  — abandoned by a crashed worker and reaped (see §13)
+    Statuses (as workers/tasks.py records them; the steps are run_issue's):
+        queued            the column default; run_issue inserts its row as
+                          running
+        running           in progress; at most one per issue (see below)
+        completed         a PR was opened, or an earlier run's open PR updated
+        no_changes        the Coder finished but left nothing to commit
+        refused, max_steps, token_budget, usd_budget, max_tokens, error
+                          how a Coder run that did not complete ended; error is
+                          also an unexpected failure in run_issue itself
+        provider_error    the Coder's run ended on a provider failure: a
+                          provider error that one switch to the fallback
+                          model (when there is one) did not get past, a
+                          malformed response, or tool results the provider
+                          could not take (the Coder's own loop ends its run
+                          with this status); or building or running the Coder
+                          raised a ProviderError or ValueError (an unknown
+                          provider, say)
+        github_error      fetching the issue, the clone, the branch or the
+                          submit (commit, push, PR) failed
+        sandbox_error     with the sandbox on: no Docker daemon answered, the
+                          container did not start, or it could be neither
+                          frozen nor stopped before host-side git staged the
+                          workspace (then nothing was committed or pushed)
+        sandbox_required  a run without the sandbox, refused before the clone
+                          because the worker can reach a Docker daemon and
+                          ALLOW_UNSANDBOXED_RUNS is off (step 1a)
+        repo_not_allowed  the repository is not in AGENT_REPO_ALLOWLIST, which
+                          is set: refused before anything touched it, with no
+                          comment on the issue (step 0)
+        stale             abandoned by a crashed worker and reaped
+                          (see _reap_stale_runs in workers/tasks.py)
+        index_error       older rows only: an indexing failure used to end the
+                          run; it is non-fatal now
+    run_issue also returns skipped_duplicate for a run it did not start
+    because another was active for the same issue; no row records that.
     """
 
     __tablename__ = "runs"
@@ -84,7 +114,13 @@ class Run(Base):
     issue_number = Column(Integer, nullable=False)
     issue_title = Column(String(500), nullable=True)
 
-    provider    = Column(String(50), nullable=True)   # "gemini" / "anthropic"
+    # The provider and model each agent role resolves to
+    # (agent.providers.resolve_role, via workers.tasks._run_models): the value
+    # itself when every role shares it, else "planner=…,coder=…,reviewer=…".
+    # A role whose provider name is unknown is recorded as configured. Cut to
+    # the column width. A switch to a fallback model during the run is not
+    # reflected here.
+    provider    = Column(String(50), nullable=True)   # e.g. "anthropic"
     model       = Column(String(100), nullable=True)  # e.g. "gemini-3.5-flash"
 
     status      = Column(String(30), nullable=False, default="queued", index=True)
@@ -106,15 +142,23 @@ class Run(Base):
     # extra queries and the PR description assembly has all data in one place.
     # Nullable for backward compatibility with pre-multi-agent runs.
     planner_output  = Column(PortableJSON, nullable=True)  # PlannerOutput.to_dict()
-    reviewer_output = Column(PortableJSON, nullable=True)  # Last ReviewerOutput.to_dict()
-    test_evidence   = Column(PortableJSON, nullable=True)  # {"red": "...", "green": "..."}
+    # ReviewerOutput.to_dict() of the review of record: the last round that
+    # judged the diff (a later round that judged nothing does not replace it;
+    # every round is in run_steps).
+    reviewer_output = Column(PortableJSON, nullable=True)
+    # Once the Coder has run: its own Red/Green evidence, {"red": "...",
+    # "green": "..."} (empty strings when its summary had none), plus
+    # "verification" (the orchestrator's own suite run: verdict, exit_code,
+    # baseline_exit, test_count) and "concern_audit" (whether the Reviewer's
+    # testable concerns gained tests) when those ran.
+    test_evidence   = Column(PortableJSON, nullable=True)
 
     # Relationships
     steps = relationship("RunStep", back_populates="run", order_by="RunStep.n",
                          cascade="all, delete-orphan")
 
     # Idempotency: at most one ACTIVE run per (repo, issue_number). Finished
-    # runs accumulate freely, so history is preserved. (plan2.md §5 G6, §7.1, D16)
+    # runs accumulate freely, so history is preserved.
     #
     # Partial indexes are supported by both Postgres and SQLite (3.8+), so the
     # same guarantee holds in tests as in production.
@@ -160,7 +204,7 @@ class RunStep(Base):
     """One row per ReAct step within a run.
 
     Written incrementally so a crashed run still has partial trace data
-    for debugging (plan2.md §4 step 8, §7.1).
+    for debugging.
     """
 
     __tablename__ = "run_steps"
@@ -214,8 +258,7 @@ class RunStep(Base):
 class WebhookEvent(Base):
     """Dedupe + audit log for every GitHub webhook received.
 
-    The unique constraint on delivery_id guards against GitHub redeliveries
-    (plan2.md §7.1, §9).
+    The unique constraint on delivery_id guards against GitHub redeliveries.
     """
 
     __tablename__ = "webhook_events"
@@ -343,7 +386,7 @@ def _selftest() -> int:
     # ── 5. Test idempotency: one ACTIVE run, many finished ones ──────────
     # The seeded run above is status='running', so a second running row for the
     # same (repo, issue) must be rejected while a finished one is allowed —
-    # that is what makes the table append-only (D16 / §22 F10).
+    # that is what makes the table append-only.
     print("idempotency: partial unique index on active runs")
     from sqlalchemy.exc import IntegrityError
     with Session(engine) as session:

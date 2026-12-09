@@ -1,7 +1,7 @@
 """
 tests/test_concern_verification.py
-Tests for the reviewer-concern verification gap (docs/master-plan.md §6) and
-multi-language chunking (§5).
+Tests for the reviewer-concern verification gap and multi-language chunking
+(described in docs/how-it-works.md and docs/retrieval.md).
 
 The gap being closed: the Reviewer would name an edge case ("empty input is
 not handled"), the Coder would say it fixed it, the suite would pass — and the
@@ -102,7 +102,7 @@ class TestCountTests:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# C3 — the audit verdicts
+# C3 — concern-audit verdicts
 # ═════════════════════════════════════════════════════════════════════════════
 
 class TestAuditConcerns:

@@ -2,7 +2,8 @@
 agent/providers/anthropic_provider.py
 Anthropic Claude adapter for the LLMProvider interface.
 
-Default model: claude-opus-4-8 (most capable for long-horizon agentic coding).
+Default model: claude-opus-4-8 (most capable for long-horizon agentic coding),
+DEFAULT_MODELS["anthropic"] in agent/providers/__init__.py.
 Uses adaptive thinking + the effort parameter; both are degraded gracefully if
 the configured model doesn't support them. Credentials resolve from the
 environment (ANTHROPIC_API_KEY) — never hard-code a key.
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import os
 
+from . import DEFAULT_MODELS
 from .base import (
     LLMResponse,
     ProviderError,
@@ -68,7 +70,10 @@ class AnthropicProvider:
             ) from e
 
         self._anthropic = anthropic
-        self.model = model or os.getenv("LLM_MODEL", "claude-opus-4-8")
+        # Without a model, this provider's default, never $LLM_MODEL as is:
+        # get_provider() resolves LLM_MODEL and drops an id that names another
+        # provider's model, which a read here would send to the Anthropic API.
+        self.model = model or DEFAULT_MODELS[self.name]
         self.effort = effort or os.getenv("LLM_EFFORT", "high")
         # The SDK auto-retries 429/5xx with backoff; bump the ceiling a little.
         self.client = anthropic.Anthropic(max_retries=max_retries, timeout=timeout)

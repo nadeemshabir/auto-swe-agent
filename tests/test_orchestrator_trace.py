@@ -1,7 +1,6 @@
 """
 tests/test_orchestrator_trace.py
-Integration tests for run identity and trace durability — plan2.md §22 F5-F7,
-F10 (M7).
+Integration tests for run identity and trace durability.
 
 These cover the machinery that makes a run *inspectable after the fact*: the id
 a caller is handed must resolve to a database row, the step trace must actually
@@ -21,10 +20,10 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 
-# ── F5: one run id, resolvable in the database ───────────────────────────────
+# ── one run id, resolvable in the database ───────────────────────────────────
 
 def test_run_id_passed_in_is_the_id_persisted(pipeline):
-    """F5: the task used to mint its own UUID, so the caller's id never matched."""
+    """The task used to mint its own UUID, so the caller's id never matched."""
     run_id = str(uuid.uuid4())
     result, _ = pipeline(run_id=run_id)
 
@@ -47,10 +46,10 @@ def test_run_id_falls_back_to_a_generated_uuid(pipeline):
     assert uuid.UUID(result["run_id"]), "no usable run_id was produced"
 
 
-# ── F6: the step trace must contain the tool calls ───────────────────────────
+# ── the step trace must contain the tool calls ───────────────────────────────
 
 def test_run_steps_persist_tool_calls(pipeline):
-    """F6: the writer read a key the loop never sets, so tools was always NULL."""
+    """The writer read a key the loop never sets, so tools was always NULL."""
     run_id = str(uuid.uuid4())
     pipeline(run_id=run_id)
 
@@ -78,7 +77,7 @@ def test_run_steps_persist_tool_calls(pipeline):
 
 
 def test_all_three_agents_appear_in_the_trace(pipeline):
-    """Per-agent observability is the reason we kept one Celery task (D14)."""
+    """One Celery task runs all three agents; agent_name keeps the trace per-agent."""
     run_id = str(uuid.uuid4())
     pipeline(run_id=run_id)
 
@@ -92,10 +91,10 @@ def test_all_three_agents_appear_in_the_trace(pipeline):
     assert agents[-1] == "reviewer", f"reviewer is not the last step: {agents}"
 
 
-# ── F7 / F10: append-only runs, history preserved ────────────────────────────
+# ── append-only runs, history preserved ──────────────────────────────────────
 
 def test_rerunning_an_issue_preserves_the_previous_run(pipeline):
-    """F7/F10: re-runs mutated the PK in place, orphaning the old run's steps."""
+    """Re-runs mutated the PK in place, orphaning the old run's steps."""
     first_id = str(uuid.uuid4())
     second_id = str(uuid.uuid4())
 
@@ -118,7 +117,7 @@ def test_rerunning_an_issue_preserves_the_previous_run(pipeline):
 
 
 def test_second_run_is_skipped_while_one_is_active(pipeline):
-    """Idempotency: never two agents working the same issue at once (G6)."""
+    """Idempotency: never two agents working the same issue at once."""
     from db.models import Run
 
     # Seed an in-flight run for this issue.
