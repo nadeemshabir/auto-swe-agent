@@ -2,10 +2,9 @@
 app/main.py
 FastAPI API gateway — webhook receiver + read API + manual trigger.
 
-This is M3/M4 of the build order (plan2.md §6.2, §7.5). It is the public entry
-point of the system: GitHub sends webhook events here, we verify the HMAC
-signature, parse the payload, check for webhook deduplication, and drop a
-job onto the Celery queue.
+This is the public entry point of the system: GitHub sends webhook events
+here, we verify the HMAC signature, parse the payload, check for webhook
+deduplication, and drop a job onto the Celery queue.
 
 It also provides a read API backed by PostgreSQL to query runs and step traces.
 
@@ -51,7 +50,7 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 # Shared secret for POST /runs. Fail-closed, matching GITHUB_WEBHOOK_SECRET:
 # with no token configured the endpoint is disabled rather than open. An
 # unauthenticated /runs lets anyone who finds the URL make the agent clone
-# arbitrary repositories and burn the LLM budget (plan2.md §22 F8).
+# arbitrary repositories and burn the LLM budget.
 AGENT_API_TOKEN = os.getenv("AGENT_API_TOKEN", "")
 
 # Optional comma-separated allowlist of "owner/repo" slugs the agent may work
@@ -75,23 +74,37 @@ def _envflag(name: str, default: str = "false") -> bool:
 
 
 # Whether webhook-triggered runs execute tests inside the hardened sandbox
-# (agent/sandbox.py) instead of host-side in the worker container.
+# (agent/sandbox.py) instead of host-side in the worker container. On means
+# every test run of the repository's code: the orchestrator's baseline and
+# verification runs as well as the Coder's run_tests.
 #
-# OFF by default, and it is a config flip rather than a code change on purpose
-# (plan2.md §10, D10): the sandbox needs a real Docker daemon on the host, which
-# container platforms — Azure Container Apps, ACI, App Service — do not provide.
+# OFF by default, and it is a config flip rather than a code change on purpose:
+# the sandbox needs a real Docker daemon on the host, which container
+# platforms — Azure Container Apps, ACI, App Service — do not provide.
 # So this stays false while deployed on a container platform, and becomes true
 # when the workload moves somewhere with a daemon (a VM, AKS with socket access,
 # or locally).
 #
 # Setting it true without a reachable daemon does NOT silently degrade: the
-# orchestrator ends the run as `sandbox_error` (workers/tasks.py step 7), so a
-# misconfiguration is loud rather than quietly running untrusted code unguarded.
+# orchestrator starts the sandbox before it runs any of the repository's code,
+# and ends the run as `sandbox_error` if it cannot (workers/tasks.py step 3b),
+# so a misconfiguration is loud rather than quietly running untrusted code
+# unguarded.
 #
 # ⚠️ Before turning this on, the sandbox image must contain the TARGET repo's
 # test dependencies — it has no network, and runs a bare `python -m pytest`
-# against the image's own site-packages. See DECISION D9.
+# against the image's own site-packages. See "The image" in docs/sandbox.md.
+# A missing one makes the baseline fail as well, so the PR reports the
+# failures as pre-existing rather than as a regression.
 USE_SANDBOX = _envflag("USE_SANDBOX")
+
+# Whether POST /runs may turn the sandbox off for a single run
+# (`"use_sandbox": false`) while USE_SANDBOX is on. OFF by default, and such a
+# request is then refused with 400: an unsandboxed run executes the
+# repository's tests in the worker, which can reach the Docker daemon — root
+# on the host — wherever the sandbox works (under docker-compose, once
+# DOCKER_GID is set). With USE_SANDBOX off this flag changes nothing here.
+ALLOW_UNSANDBOXED_RUNS = _envflag("ALLOW_UNSANDBOXED_RUNS")
 
 # ── FastAPI app ──────────────────────────────────────────────────────────────
 
@@ -108,8 +121,10 @@ class ManualRunRequest(BaseModel):
     """Body for POST /runs — manual trigger."""
     repo: str
     issue_number: int
-    # None = follow the USE_SANDBOX default; true/false overrides it for this
-    # one run, which is how you smoke-test the sandbox without changing config.
+    # None = follow the USE_SANDBOX default; true runs this one run in the
+    # sandbox, which is how you smoke-test it without changing config. false
+    # while USE_SANDBOX is on is refused with 400 unless ALLOW_UNSANDBOXED_RUNS
+    # is set.
     use_sandbox: bool | None = None
 
 
@@ -119,7 +134,7 @@ class ManualRunRequest(BaseModel):
 
 def _verify_signature(body: bytes, signature: str, secret: str) -> bool:
     """Verify the X-Hub-Signature-256 HMAC. Uses constant-time comparison to
-    prevent timing attacks (plan2.md §9)."""
+    prevent timing attacks."""
     if not secret:
         # No secret configured — reject all webhooks in production, but allow
         # in dev by logging a warning. For safety we still reject.
@@ -197,8 +212,7 @@ def _enqueue_run(run_issue, repo: str, issue_number: int, use_sandbox: bool = Fa
     worker minted its own unrelated `uuid4()` for the database row. The two
     could never match, so the DB lookup always missed, `/runs/{id}` silently
     degraded to the Celery fallback (losing planner_output, reviewer_output and
-    test_evidence), and `/runs/{id}/steps` returned 404 every time
-    (plan2.md §16 D17, §22 F5).
+    test_evidence), and `/runs/{id}/steps` returned 404 every time.
     """
     run_id = uuid.uuid4()
     return run_issue.apply_async(
@@ -242,21 +256,75 @@ async def webhook_github(
 
     delivery_id = x_github_delivery or f"unknown-{uuid.uuid4()}"
 
-    # ── M4: Deduplicate webhooks using database ──────────────────────────
-    from db.session import get_session
-    from db.models import WebhookEvent
+    # ── Deduplicate webhooks — atomic claim via the unique constraint ────
+    # The previous implementation SELECTed for an existing row, then INSERTed
+    # the event only AFTER enqueueing. Two concurrent deliveries of the same
+    # id could both pass the SELECT (classic TOCTOU), and a crash between
+    # enqueue and insert left no record at all. Instead, INSERT first: the
+    # UNIQUE constraint on delivery_id makes exactly one request win, with no
+    # application-level locking. The row starts as 'received' and is updated
+    # to its final action below; a duplicate whose original claim is still
+    # 'received' is let through, because that means the first attempt died
+    # before enqueueing (otherwise a crash there would lose the run forever).
+    # The partial unique index on active runs remains the downstream arbiter,
+    # so even a rare double-enqueue cannot produce two concurrent runs.
+    from sqlalchemy.exc import IntegrityError
 
-    with get_session() as session:
-        existing_event = session.query(WebhookEvent).filter_by(delivery_id=delivery_id).first()
-        if existing_event:
+    from db.models import WebhookEvent
+    from db.session import get_session
+
+    def _mark_event(action: str, repo: str | None = None,
+                    issue_number: int | None = None) -> None:
+        """Best-effort update of this delivery's audit row to its final state."""
+        try:
+            with get_session() as session:
+                row = session.query(WebhookEvent).filter_by(
+                    delivery_id=delivery_id).first()
+                if row is not None:
+                    row.action_taken = action
+                    if repo:
+                        row.repo = repo
+                    if issue_number is not None:
+                        row.issue_number = issue_number
+        except Exception as e:
+            log.warning("Failed to update webhook event %s: %s", delivery_id, e)
+
+    try:
+        with get_session() as session:
+            session.add(WebhookEvent(
+                delivery_id=delivery_id,
+                event_type=event_type,
+                action_taken="received",
+            ))
+    except IntegrityError:
+        # Someone already claimed this delivery id. Only reprocess if that
+        # claim never progressed past 'received' (its process died before
+        # enqueueing); anything else is a genuine duplicate.
+        stuck = False
+        try:
+            with get_session() as session:
+                row = session.query(WebhookEvent).filter_by(
+                    delivery_id=delivery_id).first()
+                stuck = row is not None and row.action_taken == "received"
+        except Exception as e:
+            log.warning("could not inspect duplicate delivery %s: %s",
+                        delivery_id, e)
+        if not stuck:
             log.info("webhook: duplicate delivery %s, skipping", delivery_id)
             return JSONResponse(
                 status_code=202,
                 content={
                     "message": "duplicate webhook ignored",
                     "delivery_id": delivery_id,
-                }
+                },
             )
+        log.warning("webhook: delivery %s was claimed but never enqueued — "
+                    "reprocessing", delivery_id)
+    except Exception as e:
+        # DB down: process the webhook anyway. Losing dedup for a window is
+        # recoverable (the runs table's partial unique index still prevents
+        # concurrent duplicate runs); dropping real work on the floor is not.
+        log.warning("webhook dedup unavailable (%s) — continuing without it", e)
 
     # ── 4. Decide if actionable ──────────────────────────────────────────
     from agent.github import parse_webhook_event
@@ -264,17 +332,7 @@ async def webhook_github(
 
     if issue is None:
         # Not actionable (wrong event, non-issue, bot author, etc.) — silent OK.
-        # Record skipped event
-        try:
-            with get_session() as session:
-                evt = WebhookEvent(
-                    delivery_id=delivery_id,
-                    event_type=event_type,
-                    action_taken="skipped",
-                )
-                session.add(evt)
-        except Exception as e:
-            log.warning("Failed to record skipped webhook event: %s", e)
+        _mark_event("skipped")
         return Response(status_code=204)
 
     # Defence in depth: the payload is HMAC-signed, so it came from a repo whose
@@ -283,36 +341,15 @@ async def webhook_github(
     # there is nothing to retry.
     if AGENT_REPO_ALLOWLIST and issue.repo not in AGENT_REPO_ALLOWLIST:
         log.warning("webhook: %s is not in AGENT_REPO_ALLOWLIST — ignoring", issue.repo)
-        try:
-            with get_session() as session:
-                session.add(WebhookEvent(
-                    delivery_id=delivery_id,
-                    event_type=event_type,
-                    repo=issue.repo,
-                    issue_number=issue.number,
-                    action_taken="skipped",
-                ))
-        except Exception as e:
-            log.warning("Failed to record disallowed-repo webhook event: %s", e)
+        _mark_event("skipped", repo=issue.repo, issue_number=issue.number)
         return Response(status_code=204)
 
     # ── 5. Enqueue the task ──────────────────────────────────────────────
     from workers.tasks import run_issue
     async_result = _enqueue_run(run_issue, issue.repo, issue.number, USE_SANDBOX)
 
-    # Record enqueued event in DB
-    try:
-        with get_session() as session:
-            evt = WebhookEvent(
-                delivery_id=delivery_id,
-                event_type=event_type,
-                repo=issue.repo,
-                issue_number=issue.number,
-                action_taken="enqueued",
-            )
-            session.add(evt)
-    except Exception as e:
-        log.warning("Failed to record enqueued webhook event: %s", e)
+    # Resolve this delivery's webhook_events row to its final state.
+    _mark_event("enqueued", repo=issue.repo, issue_number=issue.number)
 
     log.info(
         "webhook: enqueued run %s for %s#%d (delivery=%s)",
@@ -346,17 +383,36 @@ async def manual_trigger(
 
     Requires a shared secret (`Authorization: Bearer <AGENT_API_TOKEN>` or
     `X-Agent-Token`), honours AGENT_REPO_ALLOWLIST, and is rate limited.
-    Returns 202 with the run id, which resolves at GET /runs/{id}.
+    Returns 202 with the run id, which resolves at GET /runs/{id}. While
+    USE_SANDBOX is on, `use_sandbox: false` is refused with 400 unless
+    ALLOW_UNSANDBOXED_RUNS is set.
 
     Unlike the webhook this endpoint is not signed by GitHub, so it is the one
     place an outsider could otherwise start arbitrary work on arbitrary
-    repositories (plan2.md §22 F8, §9).
+    repositories.
     """
     _require_api_token(authorization, x_agent_token)
     _check_repo_allowed(req.repo)
+
+    # With USE_SANDBOX on, a run may leave the sandbox only if the operator
+    # allows it. Like the allowlist, this is checked before the rate limit:
+    # the refusal starts nothing.
+    if USE_SANDBOX and req.use_sandbox is False and not ALLOW_UNSANDBOXED_RUNS:
+        log.warning("manual: refused use_sandbox=false for %s#%d — USE_SANDBOX is "
+                    "on and ALLOW_UNSANDBOXED_RUNS is not set",
+                    req.repo, req.issue_number)
+        raise HTTPException(
+            status_code=400,
+            detail="use_sandbox=false refused: USE_SANDBOX is on for this "
+                   "deployment, and a run may opt out of the sandbox only when "
+                   "the server sets ALLOW_UNSANDBOXED_RUNS=true. Omit "
+                   "use_sandbox to run in the sandbox.",
+        )
+
     _check_rate_limit(request.client.host if request.client else "unknown")
 
-    # An explicit value in the body wins; otherwise follow the deployment default.
+    # An explicit value in the body wins (an opt-out under USE_SANDBOX only gets
+    # this far with ALLOW_UNSANDBOXED_RUNS set); otherwise follow the default.
     use_sandbox = USE_SANDBOX if req.use_sandbox is None else req.use_sandbox
 
     from workers.tasks import run_issue
@@ -389,7 +445,7 @@ async def manual_trigger(
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# Read API (backed by PostgreSQL - M4)
+# Read API (backed by PostgreSQL)
 # ═════════════════════════════════════════════════════════════════════════════
 
 @app.get("/runs")
@@ -402,7 +458,7 @@ async def list_runs(
     """Fetch a paginated list of runs from PostgreSQL.
 
     Sorts by started_at descending. Keyset pagination is implemented using
-    the `cursor` parameter (matching plan2.md §7.5).
+    the `cursor` parameter.
     """
     from db.session import get_session
     from db.models import Run
@@ -506,7 +562,7 @@ async def get_run(run_id: str):
 async def get_run_steps(run_id: str, agent: str | None = None):
     """Fetch the ordered step-by-step trace of a run from PostgreSQL.
 
-    Enables granular live tracking and replay (plan2.md §7.5).
+    Enables granular live tracking and replay.
 
     Parameters
     ----------
@@ -660,6 +716,7 @@ def _selftest() -> int:
     # Patch the webhook secret and API token for testing.
     global GITHUB_WEBHOOK_SECRET, MAX_WEBHOOK_BODY_BYTES
     global AGENT_API_TOKEN, AGENT_REPO_ALLOWLIST, RUNS_RATE_LIMIT, USE_SANDBOX
+    global ALLOW_UNSANDBOXED_RUNS
     original_secret = GITHUB_WEBHOOK_SECRET
     original_api_token = AGENT_API_TOKEN
     original_allowlist = AGENT_REPO_ALLOWLIST
@@ -725,7 +782,7 @@ def _selftest() -> int:
         check("webhook returns run_id", "run_id" in r.json())
         check("task was enqueued", len(enqueued) == 1)
 
-        # F5: the run_id handed to the caller MUST be the same UUID used for the
+        # The run_id handed to the caller MUST be the same UUID used for the
         # Celery task id and passed to the worker as runs.id — otherwise
         # GET /runs/{id} and /runs/{id}/steps can never resolve it.
         returned_id = r.json()["run_id"]
@@ -769,7 +826,7 @@ def _selftest() -> int:
         check("non-actionable → 204", r.status_code == 204)
 
         # ── manual trigger ───────────────────────────────────────────────
-        # ── manual trigger: auth required (F8) ───────────────────────────
+        # ── manual trigger: auth required ────────────────────────────────
         print("POST /runs authentication")
         body = {"repo": "test/manual", "issue_number": 7}
         auth = {"X-Agent-Token": api_token}
@@ -791,12 +848,13 @@ def _selftest() -> int:
         check("manual trigger run_id == task_id",
               r.json()["run_id"] == enqueued[2]["task_id"])
 
-        # ── sandbox flag: config flip, not a code change (D10) ───────────
+        # ── sandbox flag: config flip, not a code change ─────────────────
         # NOTE: assign the module global directly. `python -m app.main` runs this
         # file as __main__, so `import app.main` would bind a SECOND copy of the
         # module and mutating that one leaves the app under test unchanged.
         print("USE_SANDBOX flag")
         sandbox_orig = USE_SANDBOX
+        allow_orig = ALLOW_UNSANDBOXED_RUNS
 
         USE_SANDBOX = False
         client.post("/runs", json=body, headers=auth)
@@ -812,13 +870,25 @@ def _selftest() -> int:
             client.post("/runs", json=body, headers=auth)
             check("USE_SANDBOX=true becomes the default",
                   enqueued[-1]["args"][2] is True, str(enqueued[-1]["args"]))
+            ALLOW_UNSANDBOXED_RUNS = False
+            queued = len(enqueued)
+            r = client.post("/runs", json={**body, "use_sandbox": False}, headers=auth)
+            check("explicit false refused while USE_SANDBOX=true → 400",
+                  r.status_code == 400, f"got {r.status_code}")
+            check("refused opt-out not enqueued", len(enqueued) == queued)
+            ALLOW_UNSANDBOXED_RUNS = True
             client.post("/runs", json={**body, "use_sandbox": False}, headers=auth)
-            check("explicit false in body still overrides",
+            check("explicit false overrides with ALLOW_UNSANDBOXED_RUNS=true",
                   enqueued[-1]["args"][2] is False, str(enqueued[-1]["args"]))
         finally:
             USE_SANDBOX = sandbox_orig
-        check("readyz reports the sandbox mode",
-              client.get("/readyz").json().get("sandbox") in ("on", "off"))
+            ALLOW_UNSANDBOXED_RUNS = allow_orig
+        # /readyz probes real Redis + Postgres; in an offline self-test they
+        # are usually down, which is a 503 — not a failure of the sandbox flag.
+        readyz = client.get("/readyz")
+        check("readyz reports the sandbox mode (or 503 offline)",
+              readyz.json().get("sandbox") in ("on", "off")
+              or readyz.status_code == 503)
 
         # ── manual trigger: repo allowlist ───────────────────────────────
         AGENT_REPO_ALLOWLIST = {"only/this"}
@@ -852,8 +922,8 @@ def _selftest() -> int:
         finally:
             AGENT_API_TOKEN = api_token
 
-        # ── M4 Database endpoints test ───────────────────────────────────
-        print("M4 endpoint checks")
+        # ── Database endpoints test ──────────────────────────────────────
+        print("database endpoint checks")
         
         # Manually seed a run in the SQLite DB
         from db.models import Run, RunStep

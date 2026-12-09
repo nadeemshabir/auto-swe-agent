@@ -1,5 +1,5 @@
-# Normalize line endings. The agent's own file I/O (loop.py _read_text/_write_text)
-# deliberately works in LF, and everything ultimately runs on Linux (sandbox,
+# Normalize line endings. The agent's own file I/O (agent/loop.py: _decode_text and
+# the checked read/write helpers) deliberately works in LF, and everything ultimately runs on Linux (sandbox,
 # workers, CI) — so source files are checked out LF everywhere, including on
 # Windows dev machines. This also silences git's LF/CRLF warnings.
 * text=auto

@@ -5,6 +5,10 @@ __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+# Packaging output (pyproject.toml makes the repo pip-installable)
+build/
+dist/
+*.egg-info/
 
 # Environment secrets — cover every variant, not just the bare name.
 # A timestamped .env.bak once slipped past a plain '.env' rule and was

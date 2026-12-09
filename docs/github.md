@@ -26,11 +26,13 @@ What already existed before this module:
 |---|---|---|---|
 | Codebase understanding | `agent/retrieval.py` | Parses the repo's ASTs (tree-sitter), embeds chunks (sentence-transformers), stores them in ChromaDB, and assembles token-budgeted context for a query. | Done |
 | ReAct loop ("the brain") | `agent/loop.py` | Drives an LLM through Reason → Act → Observe, with a `Budget` controller and workspace-confined tools (`read_file`, `edit_file`, `run_tests`, …). | Done |
-| Provider abstraction | `agent/providers/` | Lets the loop run on Anthropic **or** Gemini via one env var, behind an `LLMProvider` interface. | Done |
+| Provider abstraction | `agent/providers/` | Lets the loop run on Anthropic **or** Gemini via `LLM_PROVIDER` (with a matching `LLM_MODEL`), behind an `LLMProvider` interface. | Done |
 
 **This module — `agent/github.py` — is the two ends of the pipeline:** the *input* (turn a GitHub issue into the task string the loop consumes) and the *output* (turn the loop's file edits into a branch, a commit, a push, and a pull request). It is what makes the agent's work reach the outside world. Before it, the loop could fix code in a local folder; after it, the agent can be handed a real issue number and answer with a real PR.
 
-The deliberate non-goal: this module does **not** decide *how* to fix anything (that's the loop) and does **not** run untrusted code in isolation (that's `sandbox.py`, still to come). It only handles the GitHub I/O.
+The deliberate non-goal: this module does **not** decide *how* to fix anything (that's the loop) and does **not** run untrusted code in isolation (that's `agent/sandbox.py`). It only handles the GitHub I/O, and hardens the git it runs in a workspace that untrusted code has touched (§5).
+
+In the running system the orchestrator (`run_issue` in `workers/tasks.py`) puts more around the loop: a baseline test run and a Planner before it, an independent test run and a Reviewer after it. Code context starts from exact locations in the issue (`agent/localize.py`) and a structural repo map (`agent/repomap.py`), with `retrieval.py`'s semantic search as a helper. This module is still both ends of that pipeline. [workflow_webhook_to_pr.md](workflow_webhook_to_pr.md) walks through every stage.
 
 ---
 
@@ -38,14 +40,14 @@ The deliberate non-goal: this module does **not** decide *how* to fix anything (
 
 `github.py` has **two independent halves and a thin layer of glue**. Keeping them independent matters: the REST half can be tested with zero git, the git half can be tested with zero network, and either could be replaced without touching the other.
 
-1. **REST client (`GitHubClient`)** — talks to GitHub's HTTP API to read issues and open/find/comment on PRs. Pure standard library.
-2. **Git helpers** — shell out to the `git` CLI to clone, branch, commit, and push the actual code.
-3. **Glue** — `parse_webhook_event` (a webhook payload → an `Issue`), `Issue.to_task()` (an issue → the loop's task string), and `submit_changes()` (commit → push → open PR in one idempotent call).
+1. **REST client (`GitHubClient`)** — talks to GitHub's HTTP API to read issues, open, find and update PRs, and comment. Pure standard library.
+2. **Git helpers** — shell out to the `git` CLI to clone, branch, commit, and push the actual code. Git runs on the host in a workspace where the repository's own code has run, so every call is hardened (§5).
+3. **Glue** — `parse_webhook_event` (a webhook payload → an `Issue`), `Issue.to_task()` (an issue → the loop's task string), and `submit_changes()` (commit → push → open or refresh the PR in one call).
 
 ### Two design rules that shaped everything
 
-- **Add no dependency.** The project already installs heavy ML/LLM packages. The GitHub layer adds *nothing* — the REST client is built on `urllib` (stdlib), and git operations call the `git` binary you already have. The only runtime requirements are `git` on `PATH` and `GITHUB_TOKEN` in the environment.
-- **Make it testable offline.** Network code that can only be tested against the live API is, in practice, never tested. So the HTTP transport, the sleep function, and the clock are all *injected* into `GitHubClient`. In tests we pass fakes; in production it uses the real ones. The entire retry/backoff/redaction machinery runs in `_selftest` with no network and no mocking library (more in §6).
+- **Add no dependency.** The project already installs heavy ML/LLM packages. The GitHub layer adds *nothing* — the REST client is built on `urllib` (stdlib), and git operations call the `git` binary you already have. The only runtime requirements are `git` on `PATH` (2.31 or newer when a token is used, §5) and `GITHUB_TOKEN` in the environment.
+- **Make it testable offline.** Network code that can only be tested against the live API is, in practice, never tested. So the HTTP transport, the sleep function, and the clock are all *injected* into `GitHubClient`. In tests we pass fakes; in production it uses the real ones. The entire retry/backoff/redaction machinery runs in `_selftest` with no network and no mocking library (more in §7).
 
 ---
 
@@ -98,7 +100,7 @@ class PullRequest:
     created: bool    # True if we opened it now, False if it already existed
 ```
 
-The `created` flag is what makes re-runs honest: the caller can tell whether it opened a fresh PR or adopted an existing one (see idempotency in §4).
+The `created` flag is what makes re-runs honest: the caller can tell whether it opened a fresh PR or adopted an existing one. `submit_changes` rewrites an adopted PR's title and body, and the orchestrator's comment on the issue says "opened" or "updated" accordingly (§4, §6).
 
 ---
 
@@ -271,7 +273,7 @@ Two things worth noting: a successful-but-empty body (e.g. a `204`) returns `{}`
 
 ### Secret hygiene
 
-`_redact(text)` replaces the token with `***` wherever it appears, and every error/URL is run through it before being surfaced (`_safe_url`). The token can therefore never end up in a log line, an exception message, or a traceback.
+The REST client sends the token only in the `Authorization` header, never in a URL. `_redact(text)` replaces it with `***` wherever it appears, and every error message and URL is run through it before being surfaced (`_safe_url`), so a `GitHubError` from this client never carries the token, even when GitHub echoes it back. The git helpers have their own, wider redaction (§5).
 
 ### The public endpoints (built on top of all that)
 
@@ -293,41 +295,85 @@ except GitHubError as e:
     raise
 ```
 
-If the agent is re-run on the same issue, the branch already has an open PR, and GitHub answers `422`. Instead of crashing, the client finds and returns the existing PR. Combined with the deterministic branch name (§5) and `--force-with-lease` push, this makes the **whole pipeline safely re-runnable**.
+If the branch already has an open PR, GitHub answers `422`. Instead of crashing, the client finds and returns the existing PR (`created=False`), with its title and body untouched.
+
+- **`update_pull_request(repo, number, *, title, body)`** → `PullRequest`. `PATCH /repos/{repo}/pulls/{number}` with a new title and body. `submit_changes` calls it on an adopted PR, so the description matches the commit now on the branch instead of the earlier run's (§6). It needs the same pull-request write permission as opening a PR; a failure raises `GitHubError`.
 
 ---
 
 ## 5. The git helpers in detail
 
-These are module-level functions (not methods) that wrap the `git` CLI. They all go through one helper:
+These are module-level functions (not methods) that wrap the `git` CLI. Git runs **on the host**, in a workspace where the repository's own tests have already run (in the sandbox, or in the worker with the sandbox off), so every command is hardened against what that code could have planted, and the token reaches only the three commands that talk to GitHub, through their environment.
+
+### How every git command is hardened
+
+Every helper goes through `_git` (`clone`, which has no repository yet, builds the same command itself):
 
 ```python
-def _git(workspace, *args, token=None, check=True, timeout=_GIT_TIMEOUT):
-    cmd = ["git", "-C", str(workspace), *args]           # -C runs git *in* the repo
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def _git(workspace, *args, token=None, check=True, timeout=_GIT_TIMEOUT, env=None):
+    cmd = ["git", *_GIT_HARDENING, "-C", str(workspace), *args]   # -C runs git *in* the repo
+    paths = "-z" in args                                           # NUL-separated path lists
+    proc = subprocess.run(cmd, capture_output=True, text=not paths,
+                          errors=None if paths else "replace",
+                          timeout=timeout, env=_git_env(env))
+    ...                                                            # -z output: os.fsdecode
     if check and proc.returncode != 0:
-        detail = _redact_token((proc.stderr or proc.stdout or "").strip(), token)
-        raise GitHubError(f"git {args[0]} {args[1]} failed (exit {...}): {detail}")
+        raise _git_error(f"git {op}", proc, token)                 # redacted, see below
     return proc
 ```
 
-It handles the three ways git can go wrong: not installed (`FileNotFoundError` → friendly message), hangs (`TimeoutExpired`), or exits non-zero (`GitHubError` with the token scrubbed). `check=False` lets a caller inspect the return code instead of raising (used by `commit_all`).
+| Layer | Setting | What it stops |
+|---|---|---|
+| `_GIT_HARDENING`, on the command line | `-c core.hooksPath=/dev/null` | hooks planted in `.git/hooks/` |
+| | `-c core.fsmonitor=` | an fsmonitor command in `.git/config` |
+| | `-c protocol.ext.allow=never` | `ext::` remotes, which run a command |
+| | `-c core.attributesFile=/dev/null`, `-c core.excludesFile=/dev/null` | the user-level attributes and ignore files (in `$XDG_CONFIG_HOME/git` or `~/.config/git`, read even without a global config), where code that once ran as the worker's user could plant a filter assignment or hide files |
+| `_GIT_ENV_HARDENING`, in the environment | `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` | system and global config: `~/.gitconfig` is writable by the worker's user, so a filter driver or include planted there would run in every later `git add`. `GIT_CONFIG_GLOBAL` needs git 2.32 or newer; an older git silently reads `~/.gitconfig` |
+| | `GIT_NO_REPLACE_OBJECTS=1` | replace refs (`refs/replace`), which a test could add to make one object, such as the tree a change is compared with, read as another |
+| `_git_env()` | the worker's environment with its secrets removed (`agent/envscrub.py`), `GIT_*` variables kept | the worker's credentials in git's environment and in everything git starts (a remote helper, ssh, a filter): an exec'd child is dumpable, so same-user code could read them from `/proc/<pid>/environ` |
+| `commit_all` | `git commit --no-verify` | hooks, a second time |
+| `stage_all` | nested `.git` entries removed before `git add -A` | a planted repository's own config (below) |
+
+Command-line config outranks every config file and reaches the git processes a command starts, with one exception: the far end of a local (`file://` or plain path) remote, which git starts with only that repository's own config. And `-c` cannot unset a filter driver or `diff.external` that the repository's own config defines. The protection there is that nothing untrusted writes that config: the Coder's tools refuse `.git` paths, the sandbox masks `.git`, `stage_all` removes nested repositories, and the orchestrator's diff for the Reviewer passes `--no-ext-diff --no-textconv`. With the sandbox off, the repository's tests run as the worker's user and can write `.git/config` like any other file; that is why `push` runs the commands that carry the token outside the workspace (below), and why the sandbox-off mode is for repositories you trust ([sandbox.md](sandbox.md#security-model)).
+
+Because system and global config are not read, a git setting the deployment needs (a proxy, a CA bundle, a URL rewrite) has to reach the agent's git through the environment: the `https_proxy` family, `GIT_SSL_CAINFO`, or `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`. `_git_env` keeps every `GIT_*` variable for that reason (`GIT_CONFIG_KEY_<n>` contains "KEY", which the scrub would otherwise drop), so a `GIT_*` variable set on the worker applies to all of its git commands.
+
+**Output decoding.** Output that is not valid UTF-8 never raises: a diff carries file content, and git prints some file names byte for byte, so invalid bytes become U+FFFD (with strict decoding, one such byte would cost the Reviewer its whole diff). Path lists from commands run with `-z` are decoded with `os.fsdecode` instead, so each name still names the same file on disk. `clone` decodes the same way.
+
+**Errors.** A missing git binary, a timeout and a non-zero exit all raise `GitHubError`, and the whole message is redacted (`_redact_token`): the raw token, the base64 credential built from it, and any `x-access-token:…@` userinfo, in git's output and in the command part alike. A timeout is raised `from None`, because `TimeoutExpired`'s own text repeats the command line. `check=False` lets a caller inspect the return code instead of raising (used by `commit_all`).
 
 ### `clone` — and how the token stays off disk
 
 ```python
 def clone(repo, dest, *, token=None, base=None, depth=1) -> Path:
-    auth_url = _authenticated_url(repo, token)           # https://x-access-token:TOKEN@github.com/owner/repo.git
+    url = _remote_url(repo)                 # https://github.com/owner/repo.git, no credentials
+    env = _auth_env(url, token)             # the token as a header; None without a token
     args = ["clone"] + (["--depth", str(depth)] if depth > 0 else []) \
-                     + (["--branch", base] if base else []) + [auth_url, str(dest)]
-    proc = subprocess.run(["git", *args], ...)           # clone authenticates with the token
+                     + (["--branch", base] if base else []) + [url, str(dest)]
+    proc = subprocess.run(["git", *_GIT_HARDENING, *args], capture_output=True,
+                          text=True, errors="replace", env=_git_env(env), ...)
     ...
-    _git(dest, "remote", "set-url", "origin", _clean_url(repo), token=token)  # scrub it back out
     configure_identity(dest)
     return dest
 ```
 
-The problem: to clone a **private** repo you must authenticate, but a normal `git clone https://token@host/...` writes that token into `.git/config` under `remote.origin.url`, where it sits on disk for the life of the checkout. The fix: clone with the authenticated URL, then **immediately rewrite the remote back to the clean, token-free URL**. The token was used transiently for the fetch and is now gone from disk. (`push` later re-supplies it inline, §below.) `depth=1` shallow-clones by default for speed; pass `0` for full history. `configure_identity` is called so commits will work even in a bare CI container.
+To clone a **private** repo git must authenticate, and the obvious way, `https://x-access-token:TOKEN@github.com/...`, leaves the token where others can read it: in `.git/config` as `remote.origin.url`, and, while git runs, on its command line, which any process in the container can read from `/proc/<pid>/cmdline`. So the URL never carries credentials, and the token reaches git only through the child's environment. `_auth_env(url, token)` builds that environment from `_git_env()`, so the only secret in it is this one, and appends three config entries through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`, after any entries the environment already sets:
+
+1. `http.<url>.extraHeader = ""`. git sends every `extraHeader` that matches the URL, and GitHub answers `400` to a request with two `Authorization` headers. An empty value clears the headers collected so far, so a host-wide header (CI and private-dependency setups often add one) cannot ride along. Such a header can reach these commands only through `GIT_CONFIG_*` in the worker's environment: system and global config are not read, `clone` has no repository config yet, and `ls-remote` and `push` run in a fresh repository of their own (below). Other extra headers set for the host are dropped too.
+2. `http.<url>.extraHeader = "Authorization: Basic <base64(x-access-token:TOKEN)>"`: the same credential the URL userinfo would produce, scoped to this repository's URL and sent on every request.
+3. `credential.helper = ""`, which clears the helper list: a rejected token fails instead of falling back to credentials a configured helper holds, and no helper is handed the token.
+
+It also sets `GIT_ALLOW_PROTOCOL` to the URL's own scheme (https for every URL `_remote_url` builds; file for a local path, as in the tests). That overrides any `protocol.<name>.allow` in config and applies after `url.<base>.insteadOf` and `pushInsteadOf` rewrites, so no config can move a command, header and all, to another transport (ssh with a configured `core.sshCommand`, a local repository whose hooks run, a remote helper); git fails with "transport '<name>' not allowed". A `GIT_ALLOW_PROTOCOL` in the worker's environment is overridden for these commands. And `GIT_TERMINAL_PROMPT=0` makes git fail instead of prompting for a username when the token is rejected.
+
+Command-scope config is never written to disk, so `origin` is the plain HTTPS URL and nothing in `.git/config` holds the token. While `clone`, `ls-remote` and `push` run, the header is in their environment, where code running as the worker's user can read it from `/proc/<pid>/environ`; that is one of the reasons the sandbox-off mode is for repositories you trust.
+
+What follows from this:
+
+- **git 2.31 or newer** is needed when a token is used, for `GIT_CONFIG_COUNT`. An older git would quietly send no credential, so `_auth_env` checks the version first and raises `GitHubError` ("git X.Y is too old: passing the GitHub token through the environment needs git 2.31 or newer") before anything starts. The worker image, on Debian bookworm, has 2.39.
+- **An invalid or expired token fails at the clone** when `clone` is called with it, public repositories included, because the header goes on every request, with "(GitHub likely rejected the token: check that it is valid and not expired)" added to git's "terminal prompts disabled" error. In `run_issue` the REST issue fetch comes first and already fails with `401` ("Bad credentials"), so such a run ends as `github_error` before the clone; there the clone's hint shows only when git rejects a token the REST API accepted.
+- **A clone timeout** (600 s) or a missing git binary raises `GitHubError`, so the run ends as `github_error`.
+
+`_remote_url(repo)` returns `https://github.com/<repo>.git`, or the host that `GITHUB_API_URL` names for GitHub Enterprise. `depth=1` shallow-clones by default for speed; pass `0` for full history. `configure_identity` is called so commits work without any global identity.
 
 ### `current_branch` — the unborn-branch gotcha
 
@@ -358,36 +404,72 @@ def branch_for_issue(number) -> str:
     return f"agent/issue-{number}"          # e.g. "agent/issue-42"
 ```
 
-Deterministic on purpose: issue #42 always maps to `agent/issue-42`, so a re-run updates the same branch and therefore the same PR, instead of littering the repo with `agent-fix-1`, `agent-fix-2`, …
+Deterministic on purpose: issue #42 always maps to `agent/issue-42`, so a re-run targets the same branch and therefore the same PR, instead of littering the repo with `agent-fix-1`, `agent-fix-2`, … ([Re-running an issue](#re-running-an-issue), §6).
+
+### `stage_all` — no nested repository for `git add` to step into
+
+```python
+def stage_all(workspace) -> list[str]:
+    for dirpath, dirnames, filenames in os.walk(workspace):    # does not follow symlinks
+        if dirpath != workspace:
+            for name in [n for n in (*dirnames, *filenames) if n.lower() == ".git"]:
+                ...   # rmtree a directory, unlink a gitfile or a symlink, log a WARNING
+        dirnames[:] = [d for d in dirnames if d.lower() != ".git"]
+    _git(workspace, "add", "-A")
+```
+
+A directory that holds a `.git` (a directory, a gitfile or a symlink) is a nested repository to git. Once one is recorded as a gitlink, `git add -A` in the top repository runs `git status` inside it, and that child git reads the nested repository's own config, which no `-c` override reaches: a filter driver there would run on the host, as the worker. Code in the sandbox can build such a repository anywhere in `/work` except the masked `/work/.git`. So before every host-side staging (`commit_all`, and the orchestrator's diff for the Reviewer, its undo of an unfinished re-run and its last check before the commit), `stage_all` removes every entry named `.git`, in any letter case, below the workspace's top level, logs each removal, and only then runs `git add -A`. The clone is never recursive, so every nested `.git` was planted by code that ran in the workspace, and git never tracks a `.git` path component, so removing one loses no repository content. If a directory cannot be listed, or an entry cannot be removed, it raises `GitHubError` without staging rather than let git find a repository the walk missed.
+
+What `git add -A` then does with the directory depends on the index:
+
+- **Where the index records a gitlink** (a submodule's path), the gitlink stays as recorded and nothing inside the directory is staged: git never stages files under a gitlink, and with the nested `.git` gone it cannot read the submodule's HEAD, so it counts the gitlink as unchanged. Files code put there are in neither the Reviewer's diff nor the commit.
+- **Anywhere else** the directory is an ordinary one again, and its files are staged like any others, so they appear in the diff the Reviewer reads and in the commit alike, whether or not `.gitmodules` names the directory.
+
+`has_uncommitted_changes` ignores submodules (`--ignore-submodules=all`) for the same reason.
 
 ### `commit_all` — returns a boolean so we never open an empty PR
 
 ```python
 def commit_all(workspace, message) -> bool:
-    _git(workspace, "add", "-A")
+    stage_all(workspace)
     staged = _git(workspace, "diff", "--cached", "--quiet", check=False)
     if staged.returncode == 0:               # exit 0 = nothing staged
         return False
-    _git(workspace, "commit", "-m", message)
+    _git(workspace, "commit", "--no-verify", "-m", message)
     return True
 ```
 
-`git diff --cached --quiet` exits `0` when the index is empty and `1` when there's something staged — so it's a clean "is there anything to commit?" probe. Returning `False` lets the orchestrator skip the push-and-PR entirely when the agent made no changes (a failed run shouldn't produce an empty PR).
+`git diff --cached --quiet` exits `0` when the index is empty and `1` when there's something staged — so it's a clean "is there anything to commit?" probe. Returning `False` lets the orchestrator skip the push-and-PR entirely when the agent made no changes (a failed run shouldn't produce an empty PR). `--no-verify` is belt-and-braces on top of the `core.hooksPath` override: an agent commit never runs repo-controlled hook code.
 
-### `push` — inline auth, force-with-lease
+### `push` — a private repository and an explicit lease
 
 ```python
 def push(workspace, branch, *, repo, token=None, force=True):
-    auth_url = _authenticated_url(repo, token)
-    args = ["push"] + (["--force-with-lease"] if force else []) + [auth_url, f"{branch}:{branch}"]
-    _git(workspace, *args, token=token)       # token redacted on failure
+    url, ref = _remote_url(repo), f"refs/heads/{branch}"
+    auth = _auth_env(url, token)
+    with _push_repository(workspace, ref, token=token) as git_dir:   # a fresh bare copy of the branch
+        env = auth if auth is not None else _git_env()
+        env["GIT_DIR"] = str(git_dir)
+        args = ["push"]
+        if force:
+            current = ...   # the ref's sha from `git ls-remote <url> <ref>`, or ""
+            args.append(f"--force-with-lease={ref}:{current}")
+        _git(git_dir, *args, url, f"{ref}:{ref}", token=token, env=env)
 ```
 
-The authenticated URL is passed **inline to this one command** rather than stored as the remote — same secret-hygiene principle as `clone`. The default `--force-with-lease` is the safe kind of force: a re-run can update the issue's branch, but git refuses if the remote has commits we haven't seen (so we never clobber someone else's work on that branch). The token is passed to `_git` only so it can be scrubbed from any error message.
+**Why not push from the workspace.** The config of the repository a git command runs in applies to it, and with the sandbox off the repository's tests run as the worker's user and can write the workspace's `.git/config`. A `url.<base>.insteadOf` or `pushInsteadOf` rewrite of the GitHub URL to an ssh command or to a local repository whose hooks run, `core.sshCommand`, proxy and TLS settings for the host, a `credential.helper`, `remote.<url>.*`: any of them would hand the credential-bearing command, header and all, to that code. So neither `ls-remote` nor the push runs in the workspace. `_push_repository` creates a new private directory under `$TMPDIR` (`tempfile.mkdtemp`, mode 0700, prefix `agent-push-`), initialises a bare repository there with an empty template (no hook files, git's default config), and copies the branch into it with a plain local fetch that carries no credential and may use only the file transport. Both credential-bearing commands then run there, with `GIT_DIR` naming that repository, and the directory is deleted afterwards, whether or not the push worked. A branch missing from the workspace fails at the copy ("could not copy refs/heads/<branch> from the workspace to push it"), before any command that carries the token runs.
+
+**Why a fetch into the copy.** A credential-free copy is not enough by itself: what keeps repository code out of it is that only `upload-pack`, the far end of that fetch, reads the workspace, and git restricts that side so that it can serve an untrusted repository. It runs no hooks, ignores `uploadpack.packObjectsHook` from repository config, and, since git's May 2024 security releases (2.39.4 and 2.45.1 among them), does not lazily fetch missing objects, which would run `git fetch` with the workspace's config. The worker image installs Debian bookworm's git 2.39 and so relies on Debian's security updates for that last part: rebuild the image to pick them up. Do not set `GIT_NO_LAZY_FETCH=0` on the worker; `GIT_*` variables reach the agent's git, and that one turns the lazy fetch back on. The same reasoning limits the credential-bearing commands to their URL's own transport (`GIT_ALLOW_PROTOCOL`, above): a redirect to a local repository would start its far end with that repository's config and hooks, and with the header in its environment.
+
+**What the private directory does not stop.** Mode 0700 keeps out other users, not the worker's own. With the sandbox off, any process of the worker's user running at that moment, such as one the tests left running outside their process group (a `setsid` or double-fork daemon, which the test run's process-group kill misses) or the tests of another run going on at the same time (the compose worker runs two at a time), can still write the push repository's config, for example an `http.proxy` or `http.sslVerify=false` for the GitHub URL, which `ls-remote` and the push then read while they carry the header; `GIT_ALLOW_PROTOCOL` stops only a switch to another transport. Such a process can also read the header from `/proc/<pid>/environ` of those commands while they run. With the sandbox on, the container is paused while host-side git runs. The full trusted-mode picture is in [sandbox.md](sandbox.md#security-model).
+
+**The lease.** With `force` (the default) the push replaces whatever the remote branch holds: a re-run branches from the base again, so its commit does not descend from the earlier run's. `git ls-remote <url> refs/heads/<branch>` reads the branch's current sha, and the push carries `--force-with-lease=refs/heads/<branch>:<sha>`, or an empty sha ("must not exist yet") when there is no such branch, with the refspec `refs/heads/<branch>:refs/heads/<branch>`. A bare `--force-with-lease` cannot work here: it compares against a remote-tracking ref, which a push to a URL from a fresh single-branch clone never has, so git rejected every re-run as `stale info`. If the branch moves, or is created, between the lookup and the push, the push is rejected instead of clobbering those commits. Commits already on the branch at lookup time, including any a person pushed there, are replaced, and the replaced sha is logged (`refs/heads/agent/issue-N exists on the remote at <sha>; replacing it`).
+
+**Disk.** During a push, `$TMPDIR` (default `/tmp`) needs room for a copy of the branch's objects, about the size of the workspace's `.git/objects` for a depth-1 clone. If the worker is killed mid-push, an `agent-push-*` directory can remain until the container is recreated; it holds no credential.
 
 ### `configure_identity`
 
-Sets `user.name` / `user.email` locally (from `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`, defaulting to the agent's own identity). Without this, `git commit` fails in a clean environment that has no global identity configured — exactly the situation inside a fresh container or CI job.
+Sets `user.name` / `user.email` in the clone's own `.git/config` (from `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`, defaulting to `auto-swe-agent` / `auto-swe-agent@users.noreply.github.com`). Host-side git reads no global or system config, so without it `git commit` would fail; the agent's commits use this identity, unless `GIT_AUTHOR_*` or `GIT_COMMITTER_*` variables in the worker's environment override it, as git lets them. The worker image's system-wide identity (`/etc/gitconfig`) serves only other git processes in the container: repository tests that commit when they run in the worker, and operator shells.
 
 ---
 
@@ -395,7 +477,7 @@ Sets `user.name` / `user.email` locally (from `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EM
 
 ### `parse_webhook_event` — and the infinite-loop guards
 
-A webhook receiver (coming in `app/main.py`) will hand raw payloads to this function. It returns an `Issue` to act on, or `None` to ignore:
+The webhook receiver, `webhook_github` in `app/main.py`, hands raw payloads to this function. It returns an `Issue` to act on, or `None` to ignore:
 
 ```python
 def parse_webhook_event(payload, *, event_type="issues", actions=_ACTIONABLE_ISSUE_ACTIONS):
@@ -416,6 +498,17 @@ It returns `None` rather than raising because a webhook endpoint receives a *fir
 - **`"pull_request" in issue`** detects that the payload is actually a PR (GitHub's issue events include PRs) and skips it. *(Note: this checks key **presence**, not truthiness — an earlier truthiness check was a bug, because the field can be an empty-ish object. See §7.)*
 - **Bot authors are skipped.** This is the classic infinite-loop trap: if the agent (or any bot) opens an issue or comments, and that fires a webhook that starts another run, you get runaway automation. Filtering `user.type == "Bot"` cuts the loop.
 
+### How `app/main.py` calls it
+
+`webhook_github` runs its security checks first and only then asks `parse_webhook_event` whether the event matters:
+
+1. A body over `MAX_WEBHOOK_BODY_BYTES` (default 1 MB) gets `413`.
+2. The `X-Hub-Signature-256` HMAC is checked against `GITHUB_WEBHOOK_SECRET` in constant time; a bad signature gets `403`, and with no secret configured every webhook is rejected.
+3. Malformed JSON or a missing `X-GitHub-Event` header gets `400`.
+4. The `X-GitHub-Delivery` ID is claimed by inserting a `webhook_events` row. A delivery whose earlier claim was already resolved (`enqueued` or `skipped`) gets `202` ("duplicate webhook ignored") and is not enqueued again; one whose claim is still `received` is processed again, even if that earlier attempt is still in flight ([persistence.md §4](persistence.md#4-idempotency--webhook-deduplication)).
+5. `parse_webhook_event(payload, event_type=...)` returning `None` gets `204`, and so does a repository outside `AGENT_REPO_ALLOWLIST` when one is set. Since a non-actionable event is not an error, GitHub has nothing to retry. The worker checks the allowlist again before it touches the repository, for tasks that reach the queue without the API.
+6. Otherwise `run_issue` is enqueued under a freshly minted `run_id`, and the response is `202` with that id.
+
 ### `submit_changes` — the output pipeline in one call
 
 ```python
@@ -425,24 +518,53 @@ def submit_changes(workspace, *, repo, branch, base, title, body="",
         return None                                          # nothing changed → no PR
     push(workspace, branch, repo=repo, token=token)
     client = client or GitHubClient(token=token)
-    return client.create_pull_request(repo, head=branch, base=base,
-                                       title=title, body=body, draft=draft)
+    pr = client.create_pull_request(repo, head=branch, base=base,
+                                    title=title, body=body, draft=draft)
+    if not pr.created:                                       # adopted an earlier run's PR
+        client.update_pull_request(repo, pr.number, title=title, body=body)
+    return pr
 ```
 
-This is the single idempotent "turn the agent's edits into a PR" call the orchestrator will use: commit → push → open-or-adopt PR, returning `None` when there was nothing to propose.
+This is the single "turn the agent's edits into a PR" call the orchestrator uses (step 10 of `run_issue` in `workers/tasks.py`): commit → push → open the PR, or adopt and refresh the one already open, returning `None` when there was nothing to propose.
+
+### Re-running an issue
+
+A `reopened` or `labeled` event, or a manual `POST /runs`, starts a fresh run for an issue the agent has worked on before. (One that arrives while a run for the issue is still active stands down as `skipped_duplicate`.) The new run clones afresh, so its branch starts again from the default branch, and:
+
+1. `branch_for_issue` gives it the same branch name, `agent/issue-N`.
+2. `push` replaces the branch on GitHub under the explicit lease, and logs the commit it replaced. Commits on the branch, including any a person added, are dropped from it; a push that lands between the lookup and the agent's push makes the push fail instead, and the run ends as `github_error`.
+3. `create_pull_request` gets `422` while the earlier PR is open, adopts it (`created=False`), and `submit_changes` rewrites its title and body with this run's description. If that `PATCH` fails, the run ends as `github_error`, although the branch was already updated.
+4. The orchestrator's comment on the issue then reads "🤖 Pull request updated: <url>" rather than "opened".
+
+### What the orchestrator puts in the PR body
+
+`submit_changes` takes the title and body as arguments; `run_issue` builds them deterministically from the run's outputs, with no extra model call. The title is `Fix #<n>: <issue title>`. The body contains, in order:
+
+- `Closes #<n>`, then **Issue** and **Root cause** from the Planner and **Fix**, the final summary of the last Coder run that completed (first 1,500 characters).
+- Up to three warnings, when they apply. **This PR also holds edits nobody reviewed or verified**: a review-round re-run stopped part-way and its edits could not be undone, so the sections below all predate them. **This PR holds changes nobody reviewed**: files that changed in the workspace after the last diff for review was taken (skipped when the first warning is shown). **This PR holds commits nobody reviewed**: the agent's branch no longer points at the commit it was created at, and the files those commits changed. The last two each name at most ten files, then how many more. With the sandbox on, the paused container and the masked `.git` leave nothing that could cause the last two ([workflow_webhook_to_pr.md](workflow_webhook_to_pr.md), Stage 8).
+- **Independent verification**, when `VERIFY_TESTS` is on (the default) and the Coder completed. It gives the verdict of the orchestrator's own test run compared with the baseline taken before any edit (`passed`, `failed_regression`, `failed_preexisting`, `failed`, `no_tests` or `error`; a regression is flagged "Do not merge without investigation"), followed by the last 2,500 characters of output in a collapsed block.
+- **Test Evidence**: the Coder's own 🔴 Red / 🟢 Green excerpts when its summary contains them. Otherwise a **Tests** section repeats the plan's `test_strategy`.
+- **Reviewer notes**, from the review of record: the first round's review, replaced by each later round that judged the diff. If the first round came back unavailable, the section holds only a warning that automated review was unavailable, the reason (a provider error, unusable output, or "Review skipped because the run budget is exhausted (<cap>)."), and a request for manual review; the concern audit is then kept only in `runs.test_evidence`. (If the Reviewer could not be run at all, because its provider could not be built, say, the section reads "No review performed." with the default "(confidence: medium)" label and no "review unavailable" banner, and `runs.reviewer_output` stays NULL.) Otherwise it gives the Reviewer's summary and confidence, and, when a later round judged nothing, a ⚠️ note that the Coder's latest changes were not reviewed, and why. Each concern of the review of record is labelled. A testable concern reads *test coverage was added this round*, ❗ *no test was added for this*, or *test coverage unverified*, depending on the latest concern audit, which compares the suite's test count before and after the Coder's most recent completed feedback round. When the review of record came after that round, a testable concern it raised for the first time therefore carries the verdict about the earlier review's concerns. Any other concern reads *not verifiable by test*. When the testable concerns that round answered left the suite no bigger, a ❗ callout gives the test counts and asks for those cases to be checked by hand; when it grew, a ✅ note says so, adding that this confirms tests were added, not that they cover every concern. If the review of record did not approve, a human-review warning follows.
+- When a re-run stopped part-way and its edits were undone, a note saying so: the PR holds the change as reviewed.
+- **Plan deviations**: files the Coder changed outside the Planner's `files_to_touch`, leaving out those of an undone re-run.
+- A footer with the run id, steps, tokens and cost.
+
+No concern is presented as addressed; `TestPRHonesty` in `tests/test_concern_verification.py` keeps it that way.
 
 ---
 
 ## 7. The offline self-test (`python -m agent.github`)
 
-Running the module with no arguments runs `_selftest()` — ~32 assertions, **no token and no network required**, exit code `0` on success. It is the proof that the robustness described above actually holds. It covers:
+Running the module with no arguments runs `_selftest()` — 39 checks, **no token and no network required**, exit code `0` on success. It is the proof that the robustness described above actually holds. It covers:
 
 - **Repo-slug validation** — accepts `owner/repo`, rejects `noslash`, `a/b/c`, `/x`, `x/`, …
 - **Webhook parsing** — parses an `opened` issue; ignores `edited`, PRs, and bot authors; extracts labels; confirms `to_task()` contains the title.
-- **The REST client against a fake transport** — this is the centrepiece. A stateful fake transport simulates a primary-rate-limit `403` **then** a `200`, and the test asserts the client *retried*, *slept once*, and *returned the issue*. It then drives `create_pull_request` through both the happy path and a `422` → "adopt existing PR" path, and a `401` whose error message is checked to confirm **the token does not leak**.
-- **The git helpers against a real temp repo** — `git init`, identity, an initial commit, `create_branch`, dirty/clean detection, and `commit_all` returning `True` then `False`.
+- **The REST client against a fake transport** — this is the centrepiece. A stateful fake transport simulates a primary-rate-limit `403` **then** a `200`, and the test asserts the client *retried*, *slept once*, and *returned the issue*. It then drives `create_pull_request` through both the happy path and a `422` → "adopt existing PR" path, checks that `update_pull_request` sends a `PATCH` with the new title and body, and checks a `401` whose error message must not **leak the token**.
+- **The git helpers against a real temp repo** — `git init`, identity, an initial commit, `create_branch`, dirty/clean detection, `commit_all` returning `True` then `False`, `stage_all` removing a planted nested `.git`, and token redaction, the base64 credential included.
+- **Git auth through the environment** — `git config --get-urlmatch` must read the credential header from `_auth_env`'s environment for the repository's URL and for no other, and the environment must forbid prompting.
+- **A re-run push** — two runs against a local bare repository standing in for GitHub, each cloning afresh, so the second must replace the first's branch under the explicit lease; both must ignore a `pushInsteadOf` planted in the workspace's config.
 
-Because the fake transport returns canned `_RawResponse`s and `sleep`/`now` are stubbed, all of this runs in milliseconds offline.
+Because the fake transport returns canned `_RawResponse`s and `sleep`/`now` are stubbed, all of this runs in about a second, offline. The pytest suites go further, still offline: `tests/test_github_rerun.py` (re-runs, header-only auth against a loopback `git http-backend` server, redaction, output that is not UTF-8, what staging does with planted repositories), `tests/test_git_token_isolation.py` (the private push repository, and the transport limit on every command that carries the token) and `tests/test_exec_boundary.py` (hooks, filters, `ext::` remotes, system and global config, and the environment git children get).
 
 ### Three real bugs the self-test caught (worth remembering)
 
@@ -458,12 +580,12 @@ Writing the test *before* trusting the code paid off immediately:
 
 | Env var | Purpose | Default |
 |---|---|---|
-| `GITHUB_TOKEN` | PAT or GitHub App installation token. Required for any real API call or push. | — |
-| `GITHUB_API_URL` | Set for GitHub Enterprise. The git host is derived from it automatically. | `https://api.github.com` |
-| `GIT_AUTHOR_NAME` | Committer name for the agent's commits. | `auto-swe-agent` |
-| `GIT_AUTHOR_EMAIL` | Committer email. | `auto-swe-agent@users.noreply.github.com` |
+| `GITHUB_TOKEN` | PAT or GitHub App installation token. Required for any real API call or push; refreshing an adopted PR needs the same pull-request write access as opening one. | — |
+| `GITHUB_API_URL` | Set for GitHub Enterprise (e.g. `https://ghe.example.com/api/v3`); trailing slashes are dropped. The git host is derived from it automatically. | `https://api.github.com` |
+| `GIT_AUTHOR_NAME` | Committer name for the agent's commits. Not passed through by `docker-compose.yml`, on purpose: git reads it from its own environment, so set in the worker it would also override the identity a target repository's tests give their own fixture repositories. Set it in a `docker-compose.override.yml` if you need it. | `auto-swe-agent` |
+| `GIT_AUTHOR_EMAIL` | Committer email for the agent's commits. Like `GIT_AUTHOR_NAME`, not passed through by `docker-compose.yml`. | `auto-swe-agent@users.noreply.github.com` |
 
-All are loaded from `.env` at import time (via `python-dotenv` if installed), mirroring how `loop.py` bootstraps config.
+All are loaded from `.env` at import time (via `python-dotenv` if installed), mirroring how `loop.py` bootstraps config. Git settings of your own (a proxy, a CA bundle) must come through the environment, since host-side git reads no system or global config (§5). Requirements on the worker host: git 2.31 or newer when a token is used, 2.32 or newer for `GIT_CONFIG_GLOBAL` to take effect, and a git with the May 2024 security fixes for the push copy (§5).
 
 ---
 
@@ -478,7 +600,7 @@ python -m agent.github
 python -m agent.github --issue owner/repo#42
 ```
 
-And the end-to-end shape the orchestrator will assemble:
+And the end-to-end shape in its minimal form. The orchestrator (`run_issue` in `workers/tasks.py`) runs a fuller version of this sequence, with planning, verification and review around the loop:
 
 ```python
 from agent.github import GitHubClient, clone, create_branch, branch_for_issue, submit_changes
@@ -500,20 +622,27 @@ pr = submit_changes(ws, repo=issue.repo, branch=branch, base=base,
 print(pr.html_url if pr else "no changes — nothing to propose")
 ```
 
+### Registering the webhook (`scripts/setup_webhook.sh`)
+
+```bash
+bash scripts/setup_webhook.sh --repo owner/name --url https://<host>   # create, or update in place
+bash scripts/setup_webhook.sh --repo owner/name --ping                 # expect a 204 delivery
+bash scripts/setup_webhook.sh --repo owner/name --list                 # hooks, events, last delivery
+bash scripts/setup_webhook.sh --repo owner/name --delete
+```
+
+The script subscribes the repository to `issues` events only, sends JSON, and sets `GITHUB_WEBHOOK_SECRET` as the HMAC secret; the URL must be HTTPS, and `/webhooks/github` is appended when it is missing. It is idempotent: a hook whose URL already ends in `/webhooks/github` is updated in place, so a rotated ngrok URL does not pile up dead hooks. It reads `GITHUB_TOKEN` (with `admin:repo_hook`, or classic `repo`, scope), `GITHUB_WEBHOOK_SECRET` and, for GitHub Enterprise, `GITHUB_API_URL` from the environment or `.env`, an exported value winning, and drops trailing slashes from the API URL as `agent/github.py` does. Neither secret is printed or put on a command line: curl reads the token from a header file only your user can read, in `$TMPDIR` and removed on exit, error or Ctrl-C, and the hook JSON, which holds the secret, from stdin. It needs `python3` and curl 7.55 or newer, and refuses an older curl before sending anything.
+
 ---
 
 ## 10. Next steps
 
-The pipeline now has a working brain (`loop.py`) and working hands (`github.py`), but they aren't yet wired together or isolated. In priority order:
+The components this module was built to serve now exist and use it:
 
-1. **`workers/tasks.py` — the orchestrator (highest leverage).** This is the function that runs the end-to-end shape from §9 as a background job: fetch issue → clone → index → run the loop → `submit_changes`. It is what makes the agent *actually autonomous*. It should: post a "working on it" comment, enforce a wall-clock/`Budget` limit per run, handle the loop finishing without changes (no PR), and post the PR link (or the failure reason) back on the issue. It depends only on the two modules that now exist.
+1. **`workers/tasks.py` — the orchestrator.** `run_issue` runs the end-to-end shape from §9 as a Celery job, with a Planner, an independent verification run and a Reviewer around the loop. It refuses a repository outside `AGENT_REPO_ALLOWLIST` before touching it, posts an acknowledgement and the plan on the issue (unless `COMMENT_ON_START` is off), shares one `Budget` across the three agents (all three check its caps before each model call) and enforces a wall-clock limit, returns `no_changes` when `submit_changes` has nothing to commit, and posts "Pull request opened" (or "updated", on a re-run), or the final status and reason, back on the issue. A run that fails before that point (fetching the issue, clone, branch, the sandbox, an exception from the Coder, or a failed submit) posts no final comment.
+2. **`agent/sandbox.py` — Docker isolation.** With `USE_SANDBOX` on, every test run of the repository's code (the baseline, the Coder's `run_tests` and the verification runs) happens in a throwaway container with no network, a read-only root filesystem and resource limits, paused between commands. The default is off. Every host-side test run gets a copy of the environment with secret-looking variables removed (`_scrubbed_env` in `agent/loop.py`), and a run without the sandbox is refused while the worker can reach a Docker daemon, unless `ALLOW_UNSANDBOXED_RUNS` is set.
+3. **`app/main.py` — the webhook receiver.** It verifies the HMAC signature, claims the delivery, calls `parse_webhook_event`, and enqueues `run_issue` for each actionable issue (see "How `app/main.py` calls it" in §6).
 
-2. **`agent/sandbox.py` — Docker isolation (the missing safety layer).** Today the loop's `run_tests` tool executes the *repository's own test suite* directly on the host — fine for trusted repos, unacceptable for arbitrary ones. `sandbox.py` should run each job in a fresh container with **no network, a read-only host filesystem, and CPU/time limits**, exposing the same tool surface (`read_file`/`edit_file`/`run_tests`) so the loop can be pointed at it without changes (loop.py was written with this swap in mind). Build this before running the agent on any untrusted issue.
+[workflow_webhook_to_pr.md](workflow_webhook_to_pr.md) follows one run through all of them.
 
-3. **`app/main.py` — the FastAPI webhook receiver.** Verifies the GitHub webhook HMAC signature, calls `parse_webhook_event`, and enqueues a Celery job (the `workers/tasks.py` function) for each actionable issue. This is the live "issue appears → run starts" front door.
-
-4. **Observability & deploy (`monitoring/`, `k8s/`, `helm/`).** Prometheus metrics off the loop's existing structured trace, Grafana dashboards, and Kubernetes/Helm manifests.
-
-A natural sequence: **`workers/tasks.py` next** (it ties together what already works and gives an end-to-end demo against a trusted repo), then **`sandbox.py`** (so it's safe on untrusted repos), then **`app/main.py`** (so it's live from webhooks).
-
-> Housekeeping reminder, unrelated to this module: the repo's `git origin` still points at the wrong project (`MOMS-Claim-Reconciliation-Pipeline`). Point it at a dedicated repo before committing further.
+What comes next for the GitHub layer itself is handling more than `issues` events: `parse_webhook_event` returns `None` for every other event type today. Two planned capabilities depend on that: recovering from failed CI runs via `check_suite` webhooks, and responding to pull-request review comments. Both need new event handling here and in `app/main.py`; updating the agent's existing branch and PR, which both also need, already works for re-runs (§6). The rest of the project's remaining work is listed under [What's next](../README.md#whats-next) in the README.

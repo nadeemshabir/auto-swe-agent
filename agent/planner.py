@@ -17,7 +17,9 @@ Design:
     before prompting, so the Planner sees the actual codebase.
   - If JSON parsing fails on the first attempt, retries once with a nudge.
     If it still fails, falls back to using the raw text as understanding.
-  - Records token usage so it counts toward the run's total budget.
+  - Records token usage so it counts toward the run's total budget, and checks
+    that budget before every model call: once a cap is reached it makes no
+    further call (no nudge, no fallback model) and returns the no-plan outcome.
   - Follow the project's self-test convention: python -m agent.planner
 
 Offline self-test:  python -m agent.planner   (no API key needed)
@@ -66,9 +68,16 @@ You are an expert software engineer analyzing a GitHub issue.
 Your job is to produce a structured analysis and repair plan. You will NOT
 write any code — a separate Coder agent will execute your plan.
 
-You will receive:
+You will receive some or all of:
 1. The issue title, body, and labels
-2. Relevant code snippets retrieved from the repository
+2. KNOWN LOCATIONS — exact file:line references extracted mechanically from
+   the issue (tracebacks, named identifiers). These are facts, not guesses:
+   prefer them over everything else when naming files_to_touch.
+3. A REPOSITORY MAP — the repo's files ranked by structural importance to
+   this issue, with their definition signatures. Use it to understand layout
+   and to pick files even when nothing in the code is named helpfully.
+4. Relevant code snippets retrieved by semantic search. Useful leads, but
+   similarity can be wrong — trust locations and structure over similarity.
 
 Respond with ONLY a JSON object in this exact format (no extra text):
 {
@@ -119,10 +128,11 @@ def _accrue(budget, provider, usage) -> None:
 
     Planner calls are real spend and must count toward the run's step/token/USD
     caps exactly like a Coder step — otherwise two of the three agents run
-    uncapped and the reported cost understates reality (plan2.md §22 F4).
+    uncapped and the reported cost understates reality.
 
-    `budget` is duck-typed (anything with `.record(usage, cost)`) so this module
-    stays standalone and its offline self-test needs no Budget import.
+    `budget` is duck-typed (anything with `.record(usage, cost)` and
+    `.exhausted()`) so this module stays standalone and its offline self-test
+    needs no Budget import.
     """
     if budget is None:
         return
@@ -134,6 +144,25 @@ def _accrue(budget, provider, usage) -> None:
         budget.record(usage, cost)
     except Exception:
         log.warning("planner: could not record usage into budget", exc_info=True)
+
+
+def _budget_exhausted(budget) -> str | None:
+    """Which cap of the shared run Budget is reached (e.g. "max_steps"), or None.
+
+    Checked before EVERY Planner model call — first attempt, JSON nudge and
+    fallback model — the rule the Coder applies before each step
+    (agent/loop.py, ReActAgent.run). Recording alone (_accrue) let the Planner
+    keep calling after a cap was hit. No budget means no caps; a budget that
+    cannot answer is logged and, like one that cannot record, never breaks
+    planning.
+    """
+    if budget is None:
+        return None
+    try:
+        return budget.exhausted()
+    except Exception:
+        log.warning("planner: could not check the budget", exc_info=True)
+        return None
 
 
 def _retrieve_context(workspace: str | Path, issue_text: str,
@@ -175,6 +204,8 @@ def run_planner(
     budget=None,
     fallback_provider=None,
     on_model_switch=None,
+    repo_map: str = "",
+    known_locations: str = "",
 ) -> tuple[PlannerOutput, Usage]:
     """Run the Planner agent.
 
@@ -198,14 +229,25 @@ def run_planner(
         codebase guesses `files_to_touch` from the issue title alone.
     budget : Budget, optional
         Shared run budget. When given, every Planner model call is accrued into
-        it so Planner spend counts toward the run's caps (plan2.md §22 F4).
+        it so Planner spend counts toward the run's caps, and it is checked
+        before each call: once `budget.exhausted()` names a cap, the Planner
+        makes no further call — no nudge, no fallback model — and returns the
+        no-plan outcome (empty plan_steps).
     fallback_provider : LLMProvider, optional
         Model to retry on when the configured one yields no usable plan. If
         omitted, one is resolved from FALLBACK_MODELS — but ONLY when `provider`
-        was not supplied by the caller (§22 F24).
+        was not supplied by the caller.
     on_model_switch : callable, optional
         Called as (agent_name, old_model, new_model, reason) when the Planner
         falls back, so the caller can make the degradation visible.
+    repo_map : str, optional
+        Ranked structural map from agent.repomap.build_repo_map. Supplied by
+        the orchestrator (built once, shared with the Coder). Structure-based,
+        so it keeps working when the repo's names are meaningless — the case
+        where semantic retrieval degrades (docs/retrieval.md).
+    known_locations : str, optional
+        Exact file:line block from agent.localize.extract_locations. The
+        strongest signal there is; shown to the model first.
 
     Returns
     -------
@@ -222,10 +264,16 @@ def run_planner(
                                           k=retrieval_k,
                                           token_budget=retrieval_budget)
 
-    # Build the user message.
+    # Build the user message. Order is deliberate — exact locations first,
+    # structure second, similarity last — matching how much each signal can
+    # be trusted (and models weigh earlier context more).
     parts = [issue_text]
+    if known_locations:
+        parts.append(f"\n\n{known_locations}")
+    if repo_map:
+        parts.append(f"\n\n--- REPOSITORY MAP (ranked by structural relevance) ---\n{repo_map}")
     if code_context:
-        parts.append(f"\n\n--- RELEVANT CODE FROM THE REPOSITORY ---\n{code_context}")
+        parts.append(f"\n\n--- RELEVANT CODE FROM THE REPOSITORY (semantic search) ---\n{code_context}")
     user_text = "\n".join(parts)
 
     total_usage = Usage()
@@ -234,18 +282,25 @@ def run_planner(
     # — once more on the fallback model. A model can be reachable but unusable:
     # overloaded (503), or emitting output the parser cannot use. Both used to
     # leave the Coder running with no plan_steps, no files_to_touch and no
-    # test_strategy, which is worse than a duller model that answers cleanly
-    # (plan2.md §22 F24).
+    # test_strategy, which is worse than a duller model that answers cleanly.
     plan, usage, raw = _attempt(provider, user_text, max_tokens, budget, "configured")
     total_usage = total_usage + usage
 
     if not plan.plan_steps:
-        # Only auto-resolve a fallback when WE chose the provider. An explicit
-        # provider= means the caller wants that one specifically — silently
-        # reaching for a different model would surprise them, and would make
-        # offline tests fire real API calls the moment a key is in .env.
+        # The fallback is another model call, so a spent budget rules it out —
+        # checked before resolving or announcing a switch that would not run.
+        # Otherwise, only auto-resolve a fallback when WE chose the provider.
+        # An explicit provider= means the caller wants that one specifically —
+        # silently reaching for a different model would surprise them, and
+        # would make offline tests fire real API calls the moment a key is in
+        # .env.
         fallback = fallback_provider
-        if fallback is None and not caller_supplied_provider:
+        cap = _budget_exhausted(budget)
+        if cap:
+            log.warning("planner: budget exhausted (%s) — no fallback "
+                        "attempt", cap)
+            fallback = None
+        elif fallback is None and not caller_supplied_provider:
             fallback = get_fallback_for_role("planner")
         if fallback is not None:
             old_model = getattr(provider, "model", "?")
@@ -285,12 +340,19 @@ def _attempt(provider, user_text: str, max_tokens: int, budget,
 
     Returns (plan, usage, raw_text). `plan.plan_steps` being empty means this
     model did not produce anything usable — the caller decides whether to try
-    another one.
+    another one. Each call is preceded by a budget check; a spent budget ends
+    the attempt without calling the model.
     """
     model = getattr(provider, "model", "?")
-    messages = [provider.user_message(user_text)]
     usage = Usage()
 
+    cap = _budget_exhausted(budget)
+    if cap:
+        log.warning("planner[%s/%s]: budget exhausted (%s) — not calling the "
+                    "model", label, model, cap)
+        return PlannerOutput(), usage, ""
+
+    messages = [provider.user_message(user_text)]
     try:
         resp = provider.complete(system=PLANNER_SYSTEM, messages=messages,
                                  tools=[], max_tokens=max_tokens)
@@ -304,7 +366,13 @@ def _attempt(provider, user_text: str, max_tokens: int, budget,
     if plan.plan_steps:
         return plan, usage, resp.text
 
-    # Unparseable — nudge once for raw JSON before giving up on this model.
+    # Unparseable — nudge once for raw JSON before giving up on this model,
+    # unless that first call used up the budget.
+    cap = _budget_exhausted(budget)
+    if cap:
+        log.warning("planner[%s/%s]: unparseable output, and the budget is "
+                    "exhausted (%s) — not nudging", label, model, cap)
+        return plan, usage, resp.text
     log.warning("planner[%s/%s]: unparseable output, nudging for raw JSON",
                 label, model)
     try:

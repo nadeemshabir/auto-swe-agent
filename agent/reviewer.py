@@ -16,6 +16,11 @@ Design:
     falling back to PLANNER_PROVIDER / LLM_PROVIDER.
   - If JSON parsing fails, defaults to 'approve' — a parsing failure should
     not block the PR.
+  - Checks the shared run budget before every model call. Once a cap is
+    reached it makes no call (and tries no fallback model) and fails open the
+    same way, with review_status='unavailable' as on a provider error, and
+    with budget_exhausted naming the cap: the one field that tells a refused
+    review, which called no model, from a failed one.
 
 Offline self-test:  python -m agent.reviewer   (no API key needed)
 """
@@ -48,6 +53,21 @@ except ImportError:
 
 log = logging.getLogger("agent.reviewer")
 
+# How much of the diff (the Reviewer's, and the prior diff in a feedback task)
+# and of the test output a prompt carries. A longer text is cut, and the cut is
+# marked (_clip), so whoever reads the prompt knows it saw only part.
+MAX_DIFF_CHARS = 8000
+MAX_TEST_OUTPUT_CHARS = 4000
+
+
+def _clip(text: str, limit: int, what: str) -> str:
+    """`text` cut to its first `limit` characters, followed by a line saying
+    so when anything was cut."""
+    if len(text) <= limit:
+        return text
+    return (f"{text[:limit]}\n"
+            f"[{what} truncated: first {limit} of {len(text)} characters shown]")
+
 
 # ── system prompt ────────────────────────────────────────────────────────────
 
@@ -77,9 +97,23 @@ Respond with ONLY a JSON object (no extra text, no markdown fences):
 {
   "verdict": "approve" or "request_changes",
   "concerns": ["specific issue 1", "specific issue 2"],
+  "testable_concerns": ["the subset of concerns a test could prove fixed"],
   "confidence": "high" or "medium" or "low",
   "summary": "1-2 sentence overall assessment"
 }
+
+About "testable_concerns" — this field is load-bearing, not decoration.
+Copy into it, VERBATIM, every concern from "concerns" that a regression test
+could demonstrate: unhandled edge cases (empty input, zero, negative, None,
+boundary values), wrong error handling, incorrect behaviour under specific
+inputs. These become a hard requirement on the next round: the Coder is
+required to add a test for each one, and the orchestrator checks mechanically
+that the test count actually grew — a claim of "handled it" with no new test
+is caught and reported in the pull request.
+
+Leave out of "testable_concerns" anything a test cannot settle: naming,
+structure, readability, documentation, or stylistic preference. Those are
+still reported, but as explicitly unverified.
 
 If the fix is correct and complete, verdict should be "approve" with an empty
 concerns list. Be rigorous but not pedantic — don't request changes for style
@@ -95,8 +129,8 @@ def _accrue(budget, provider, usage) -> None:
     """Record one model call against the shared run Budget.
 
     Reviewer calls are real spend and must count toward the run's step/token/USD
-    caps exactly like a Coder step (plan2.md §22 F4). `budget` is duck-typed so
-    this module stays standalone for its offline self-test.
+    caps exactly like a Coder step. `budget` is duck-typed (`.record()` and
+    `.exhausted()`) so this module stays standalone for its offline self-test.
     """
     if budget is None:
         return
@@ -108,6 +142,24 @@ def _accrue(budget, provider, usage) -> None:
         budget.record(usage, cost)
     except Exception:
         log.warning("reviewer: could not record usage into budget", exc_info=True)
+
+
+def _budget_exhausted(budget) -> str | None:
+    """Which cap of the shared run Budget is reached (e.g. "max_steps"), or None.
+
+    Checked before EVERY Reviewer model call, the fallback model's included —
+    the rule the Coder applies before each step (agent/loop.py,
+    ReActAgent.run). Recording alone (_accrue) let a review round call the
+    model after a cap was hit. No budget means no caps; a budget that cannot
+    answer is logged and, like one that cannot record, never breaks a review.
+    """
+    if budget is None:
+        return None
+    try:
+        return budget.exhausted()
+    except Exception:
+        log.warning("reviewer: could not check the budget", exc_info=True)
+        return None
 
 
 def _get_reviewer_provider():
@@ -154,21 +206,28 @@ def run_reviewer(
         The git diff of the Coder's changes. MUST be captured against a staged
         index (`git add -A && git diff --cached`) so files the Coder created —
         typically the new test — are visible. A plain `git diff` omits untracked
-        files entirely (plan2.md §22 F2).
+        files entirely. The prompt carries its first MAX_DIFF_CHARS
+        characters, and says so when there are more.
     test_output : str
-        Real `run_tests` output from the Coder's trace — not its prose summary
-        (plan2.md §22 F11).
+        Real test output, never the Coder's prose summary: the orchestrator's
+        independent verification run when one ran, else the Coder's last
+        `run_tests` result. The prompt carries its first
+        MAX_TEST_OUTPUT_CHARS characters, and says so when there are more.
     provider : LLMProvider, optional
         Override the provider. If None, uses REVIEWER_PROVIDER / LLM_PROVIDER.
     max_tokens : int
         Max output tokens for the LLM call.
     budget : Budget, optional
-        Shared run budget. When given, the Reviewer's model call is accrued into
-        it so Reviewer spend counts toward the run's caps (plan2.md §22 F4).
+        Shared run budget. When given, every Reviewer model call is accrued
+        into it so Reviewer spend counts toward the run's caps, and it is
+        checked before each call: once `budget.exhausted()` names a cap, no
+        call is made (nor a fallback tried) and the review fails open as
+        verdict 'approve' with review_status='unavailable', as on a provider
+        error, and with `budget_exhausted` set to that cap.
     fallback_provider : LLMProvider, optional
         Model to retry on when the configured one returns no usable review. If
         omitted, one is resolved from FALLBACK_MODELS — but ONLY when `provider`
-        was not supplied by the caller, matching run_planner (§22 F24).
+        was not supplied by the caller, matching run_planner.
     on_model_switch : callable, optional
         Called as (agent_name, old_model, new_model, reason) when the Reviewer
         falls back, so the caller can make the degradation visible.
@@ -199,10 +258,11 @@ def run_reviewer(
     parts.extend([
         "",
         "=== GIT DIFF ===",
-        diff[:8000] if diff else "(no diff available)",
+        _clip(diff, MAX_DIFF_CHARS, "diff") if diff else "(no diff available)",
         "",
         "=== TEST RESULTS ===",
-        test_output[:4000] if test_output else "(no test output available)",
+        (_clip(test_output, MAX_TEST_OUTPUT_CHARS, "test output")
+         if test_output else "(no test output available)"),
     ])
 
     user_text = "\n".join(parts)
@@ -214,16 +274,23 @@ def run_reviewer(
     #
     # The Reviewer needs this MORE than the Planner does, not less. An
     # unparseable plan is loudly empty; an unparseable review silently becomes
-    # `approve` with review_status="unavailable" (D18/F15), so the pipeline
-    # opens a PR that nothing actually reviewed. That is the failure mode the
-    # gate exists to prevent, so it is worth one retry on a duller model that
-    # answers in clean JSON before we give up and fail open.
+    # `approve` with review_status="unavailable", so the pipeline opens a PR
+    # that nothing actually reviewed. That is the failure mode the gate exists
+    # to prevent, so it is worth one retry on a duller model that answers in
+    # clean JSON before we give up and fail open — budget permitting: the
+    # retry is another model call, so a spent budget rules it out (checked
+    # before resolving or announcing a switch that would not run).
     review, usage, err = _attempt(provider, user_text, max_tokens, budget, "configured")
     total_usage = total_usage + usage
 
     if not review.was_reviewed:
         fallback = fallback_provider
-        if fallback is None and not caller_supplied_provider:
+        cap = _budget_exhausted(budget)
+        if cap:
+            log.warning("reviewer: budget exhausted (%s) — no fallback "
+                        "attempt", cap)
+            fallback = None
+        elif fallback is None and not caller_supplied_provider:
             fallback = get_fallback_for_role("reviewer")
         if fallback is not None:
             old_model = getattr(provider, "model", "?")
@@ -261,9 +328,24 @@ def _attempt(provider, user_text: str, max_tokens: int, budget,
 
     Returns (review, usage, error). `error` is a non-empty string only when the
     provider itself failed, which the caller uses to describe the switch.
-    Never raises: a failed attempt returns a review flagged `unavailable` so the
-    pipeline fails open (plan2.md §16 D18, §22 F15).
+    Never raises: a failed attempt returns a review flagged `unavailable`, so
+    the pipeline fails open (a broken reviewer must never block a PR) while
+    the PR body still says plainly that no review happened. An attempt refused
+    because the run's budget is exhausted fails the same way, without calling
+    the model, and carries the cap in `budget_exhausted`.
     """
+    cap = _budget_exhausted(budget)
+    if cap:
+        log.warning("reviewer[%s]: budget exhausted (%s) — not calling the "
+                    "model", label, cap)
+        return ReviewerOutput(
+            verdict="approve",
+            summary=f"Review skipped because the run budget is exhausted ({cap}).",
+            confidence="low",
+            review_status="unavailable",
+            budget_exhausted=cap,
+        ), Usage(), ""
+
     try:
         resp = provider.complete(
             system=REVIEWER_SYSTEM,
@@ -302,9 +384,10 @@ def build_feedback_task(
     `prior_diff` and `prior_summary` matter: the Coder re-runs through a fresh
     ReAct loop with an empty message history, so without them it has no memory
     of what it just did and has to re-derive the whole change from scratch —
-    burning budget that the run may not have, and risking undoing its own work
-    (plan2.md §22 F13). Passing the diff makes the second pass an edit rather
-    than a rediscovery.
+    burning budget that the run may not have, and risking undoing its own work.
+    Passing the diff makes the second pass an edit rather than a rediscovery.
+    Its first MAX_DIFF_CHARS characters go in, with a line saying so when
+    there are more.
     """
     lines = [
         "You previously made a fix, and a code reviewer has requested changes.",
@@ -318,9 +401,11 @@ def build_feedback_task(
         f"Summary: {review.summary}",
     ]
     if review.concerns:
+        testable = set(review.testable_concerns or [])
         lines.append("Concerns:")
         for i, concern in enumerate(review.concerns, 1):
-            lines.append(f"  {i}. {concern}")
+            marker = "  [TEST REQUIRED]" if concern in testable else ""
+            lines.append(f"  {i}. {concern}{marker}")
 
     if prior_summary:
         lines.extend(["", "=== WHAT YOU DID LAST ROUND ===", prior_summary.strip()])
@@ -329,12 +414,28 @@ def build_feedback_task(
         lines.extend([
             "",
             "=== YOUR CHANGES SO FAR (already on disk) ===",
-            prior_diff[:8000],
+            _clip(prior_diff, MAX_DIFF_CHARS, "diff"),
         ])
 
     lines.extend([
         "",
         "Address EACH concern listed above, then run the tests again.",
+    ])
+
+    if review.testable_concerns:
+        lines.extend([
+            "",
+            f"MANDATORY: {len(review.testable_concerns)} concern(s) are marked "
+            "[TEST REQUIRED]. For each one you must ADD a test case that fails "
+            "against the current behaviour and passes after your fix. Fixing the "
+            "code without adding the test does not count as addressing it — the "
+            "orchestrator runs the suite itself and checks whether the test count "
+            "grew, and reports in the pull request when it did not.",
+            "Add the tests to the existing test file where possible, and run the "
+            "suite with run_tests before you finish.",
+        ])
+
+    lines.extend([
         "Keep the Red→Green evidence headings in your final summary if you have them.",
         "",
         "=== ORIGINAL CONTEXT ===",
@@ -464,6 +565,33 @@ def _selftest() -> int:
     check("error → approve", review.approved)
     check("error → low confidence", review.confidence == "low")
     check("error → zero usage", usage.input_tokens == 0)
+    check("error → not marked as a budget refusal", review.budget_exhausted is None)
+
+    # ── Test 4b: Spent budget → no call, marked as a refusal ─────────────
+    print("spent budget")
+
+    class SpentBudget:
+        def exhausted(self):
+            return "max_steps"
+
+        def record(self, usage, cost):
+            pass
+
+    class CountingProvider(MockProvider):
+        calls = 0
+
+        def complete(self, **kwargs):
+            CountingProvider.calls += 1
+            return super().complete(**kwargs)
+
+    review, _ = run_reviewer(
+        "Fix it.", test_plan, test_diff, test_output,
+        provider=CountingProvider(approve_json), budget=SpentBudget(),
+    )
+    check("spent budget → no model call", CountingProvider.calls == 0)
+    check("spent budget → unavailable", not review.was_reviewed)
+    check("spent budget → budget_exhausted names the cap",
+          review.budget_exhausted == "max_steps")
 
     # ── Test 5: build_feedback_task ──────────────────────────────────────
     print("feedback task builder")

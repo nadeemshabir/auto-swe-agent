@@ -2,7 +2,7 @@
 
 This package provides SQLAlchemy models (runs, run_steps, webhook_events),
 a session factory, and Alembic migrations. It is the system of record for
-all agent activity (plan2.md §7.1).
+all agent activity.
 
 Quick start:
     from db.session import get_session

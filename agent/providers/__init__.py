@@ -21,12 +21,19 @@ Resolution for each of the six values (see `resolve_role`):
 Rule 3 is the important one: resolution always terminates at a real provider and
 a real model, so a half-filled .env can never produce an empty model name.
 
-One subtlety that used to be a live bug (plan2.md §22 F17): a MODEL NAME IS
-PROVIDER-SPECIFIC. If the global config is Gemini and you override just
-PLANNER_PROVIDER=anthropic, the Planner must NOT inherit the global Gemini
-LLM_MODEL — that would send "gemini-3.5-flash-lite" to the Anthropic API. So
-step 2 applies to the model only when the resolved provider matches the global
-provider; otherwise resolution falls through to that provider's own default.
+One subtlety that used to be a live bug: a MODEL NAME IS PROVIDER-SPECIFIC. If
+the global config is Gemini and you override just PLANNER_PROVIDER=anthropic,
+the Planner must NOT inherit the global Gemini LLM_MODEL — that would send
+"gemini-3.5-flash-lite" to the Anthropic API. So step 2 applies to the model
+only when the resolved provider matches the global provider; otherwise
+resolution falls through to that provider's own default.
+
+The global pair can disagree too: switch LLM_PROVIDER and leave LLM_MODEL
+naming the old vendor's model. So a global model id — LLM_MODEL, and
+LLM_FALLBACK_MODEL in `get_fallback_for_role` — is also dropped, with a
+warning, when it recognisably names ANOTHER provider's model; that provider's
+own default is used instead (`_global_model`). An id that matches no known
+prefix is passed through, and an explicit <ROLE>_MODEL is taken as written.
 
 See docs/llm-provider-abstraction.md.
 """
@@ -71,8 +78,9 @@ DEFAULT_PROVIDER = "anthropic"
 # resort when nothing is configured.
 #
 # NOTE: these ids predate several provider releases and are pending validation
-# (plan2.md DECISION D20). Update them here — this dict is the single source of
-# truth for "what model do we use when nobody said" — not in the adapters.
+# against each provider's live model catalogue. Update them here — this dict is
+# the single source of truth for "what model do we use when nobody said" — not
+# in the adapters.
 DEFAULT_MODELS: dict[str, str] = {
     "anthropic": "claude-opus-4-8",
     "gemini": "gemini-3.5-flash",
@@ -84,8 +92,10 @@ DEFAULT_MODELS: dict[str, str] = {
 # exactly what a fallback must not do.
 #
 # Override with LLM_FALLBACK_MODEL when the configured provider needs something
-# different. A fallback is only attempted when it differs from the model that
-# just failed — otherwise it would just repeat the same call.
+# different. It is one id for every role, so a role on a provider it does not
+# belong to keeps this table's entry (see `_global_model`). A fallback is only
+# attempted when it differs from the model that just failed — otherwise it
+# would just repeat the same call.
 FALLBACK_MODELS: dict[str, str] = {
     "anthropic": "claude-opus-4-8",
     # An OLDER generation on purpose. The point of a fallback is spare capacity,
@@ -115,6 +125,51 @@ def _known(provider: str) -> str:
     return provider
 
 
+# Model-id prefixes that identify each provider's models. They only catch a
+# global model id about to reach the wrong provider (`_global_model`); they do
+# not validate ids. One that matches no entry — a new or custom model — passes
+# through, and the provider's API decides. "models/" is the resource-name form
+# Gemini also accepts ("models/gemini-2.5-flash").
+_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
+    "anthropic": ("claude-",),
+    "gemini": ("gemini-", "gemma-", "models/"),
+}
+
+
+def _model_owner(model: str) -> str | None:
+    """The provider `model` recognisably belongs to, or None if it is unknown."""
+    model = model.strip().lower()
+    for provider, prefixes in _MODEL_PREFIXES.items():
+        if model.startswith(prefixes):
+            return provider
+    return None
+
+
+def _global_model(var: str, provider: str, default: str) -> str:
+    """The model id in global variable `var`, for use with `provider`.
+
+    Returns `default` when `var` is unset, or when it names ANOTHER provider's
+    model. LLM_MODEL and LLM_FALLBACK_MODEL are single ids shared by every
+    role, so they go stale: switch LLM_PROVIDER and LLM_MODEL still names the
+    old vendor's model. Sending it would only earn a rejection and a switch to
+    a fallback model nobody chose. The outcome mirrors the per-role guard in
+    `resolve_role` (that provider's own default), but logged as a warning:
+    there the global id was never meant for the role, while here an id meant
+    for it is dropped. That id need not be the operator's own: a deployment
+    that fills in a default for an empty variable can supply it.
+    """
+    model = _env(var)
+    owner = _model_owner(model)
+    if owner and owner != provider:
+        log.warning(
+            "%s=%r is a model for %s, but the provider is %s: ignoring it "
+            "and using %r instead",
+            var, model, owner, provider, default,
+        )
+        return default
+    return model or default
+
+
 def resolve_role(role: str) -> tuple[str, str]:
     """Resolve (provider, model) for one agent role.
 
@@ -127,7 +182,8 @@ def resolve_role(role: str) -> tuple[str, str]:
     -------
     tuple[str, str]
         A validated provider name and a non-empty model id. Never returns an
-        empty string for either.
+        empty string for either, nor an inherited LLM_MODEL that names another
+        provider's model (see `_global_model`).
 
     Raises
     ------
@@ -149,8 +205,9 @@ def resolve_role(role: str) -> tuple[str, str]:
 
     model = _env(f"{prefix}_MODEL")
     if not model and provider == global_provider:
-        # Safe to inherit: same provider, so a global model id is meaningful.
-        model = _env("LLM_MODEL")
+        # Same provider, so the global model id is meant for this role, unless
+        # it names another provider's model; then this one's default applies.
+        model = _global_model("LLM_MODEL", provider, DEFAULT_MODELS[provider])
     if not model:
         model = DEFAULT_MODELS[provider]
         if role_provider:
@@ -173,14 +230,17 @@ def get_fallback_for_role(role: str) -> LLMProvider | None:
     preview model returning 503 under load, or one whose output the caller
     cannot parse. Both leave the pipeline running with no plan rather than
     failing outright, which is worse than switching to a duller model that
-    works (plan2.md §22 F24).
+    works.
     """
     try:
         provider, model = resolve_role(role)
     except ProviderError:
         return None
 
-    fallback = _env("LLM_FALLBACK_MODEL") or FALLBACK_MODELS.get(provider, "")
+    # LLM_FALLBACK_MODEL serves every role; one on another provider keeps its
+    # own FALLBACK_MODELS entry instead of being sent a foreign id.
+    fallback = _global_model("LLM_FALLBACK_MODEL", provider,
+                             FALLBACK_MODELS.get(provider, ""))
     if not fallback or fallback == model:
         return None
 
@@ -209,17 +269,19 @@ def get_provider(name: str | None = None, **kwargs) -> LLMProvider:
 
     `name` defaults to $LLM_PROVIDER, then DEFAULT_PROVIDER. When no `model` is
     supplied, one is resolved the same way `resolve_role` does — inheriting
-    $LLM_MODEL only when it belongs to the provider being built, otherwise
-    falling back to that provider's own default. This keeps direct callers
-    (`agent.loop`'s CLI, self-tests) safe from the cross-provider model mix-up
-    described in the module docstring.
+    $LLM_MODEL only when it belongs to the provider being built (configured for
+    it, and not another provider's model id), otherwise falling back to that
+    provider's own default. This keeps direct callers (`agent.loop`'s CLI,
+    self-tests) safe from the cross-provider model mix-ups described in the
+    module docstring.
     """
     global_provider = _known(_env("LLM_PROVIDER") or DEFAULT_PROVIDER)
     provider = _known(name) if name else global_provider
 
     if not kwargs.get("model"):
-        model = _env("LLM_MODEL") if provider == global_provider else ""
-        kwargs["model"] = model or DEFAULT_MODELS[provider]
+        default = DEFAULT_MODELS[provider]
+        kwargs["model"] = (_global_model("LLM_MODEL", provider, default)
+                           if provider == global_provider else default)
 
     if provider == "anthropic":
         from .anthropic_provider import AnthropicProvider

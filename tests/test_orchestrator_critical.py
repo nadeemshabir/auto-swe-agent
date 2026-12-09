@@ -1,6 +1,7 @@
 """
 tests/test_orchestrator_critical.py
-Integration tests for the multi-agent handoffs — plan2.md §22 F1-F4, F11 (M6).
+Integration tests for the multi-agent handoffs: what the Planner, Coder and
+Reviewer pass to each other, which no single module's self-test can see.
 
 The harness lives in conftest.py. Each test below was confirmed to FAIL against
 the pre-fix code before being accepted — a test that passes both before and
@@ -16,10 +17,10 @@ from pathlib import Path
 import pytest
 
 
-# ── F1: the Planner must see the code ────────────────────────────────────────
+# ── the Planner must see the code ────────────────────────────────────────────
 
 def test_planner_runs_after_clone_and_index_with_retrieval(pipeline):
-    """F1: a Planner that has not seen the repo guesses files_to_touch."""
+    """A Planner that has not seen the repo guesses files_to_touch."""
     _, cap = pipeline()
 
     assert len(cap["planner_calls"]) == 1
@@ -34,10 +35,10 @@ def test_planner_runs_after_clone_and_index_with_retrieval(pipeline):
         "retrieval was disabled — the planner is working from issue text alone"
 
 
-# ── F2 / F11: the Reviewer must see the whole change ─────────────────────────
+# ── the Reviewer must see the whole change ───────────────────────────────────
 
 def test_reviewer_diff_includes_files_the_coder_created(pipeline):
-    """F2: plain `git diff` omits untracked files, hiding the new test."""
+    """Plain `git diff` omits untracked files, hiding the new test."""
     _, cap = pipeline()
 
     assert cap["reviewer_calls"], "reviewer never ran"
@@ -50,7 +51,7 @@ def test_reviewer_diff_includes_files_the_coder_created(pipeline):
 
 
 def test_reviewer_gets_real_test_output_not_prose(pipeline):
-    """F11: the Reviewer was being handed the Coder's summary as 'TEST RESULTS'."""
+    """The Reviewer was being handed the Coder's summary as 'TEST RESULTS'."""
     _, cap = pipeline()
 
     test_output = cap["reviewer_calls"][0]["test_output"]
@@ -60,10 +61,10 @@ def test_reviewer_gets_real_test_output_not_prose(pipeline):
         "the Coder's prose summary is being passed off as test output"
 
 
-# ── F4: one budget across all three agents ───────────────────────────────────
+# ── one budget across all three agents ───────────────────────────────────────
 
 def test_budget_covers_all_three_agents_without_double_counting(pipeline):
-    """F4: Coder rounds were double-counted; Planner/Reviewer weren't counted."""
+    """Coder rounds were double-counted; Planner/Reviewer weren't counted."""
     result, _ = pipeline()
 
     # planner $1.00 + reviewer $0.50 + coder (3 calls x $0.20) = $2.10
@@ -75,10 +76,10 @@ def test_budget_covers_all_three_agents_without_double_counting(pipeline):
     assert result["steps"] == 5, f"steps {result['steps']} — expected 5"
 
 
-# ── F3: a good fix survives a failed review round ────────────────────────────
+# ── a good fix survives a failed review round ────────────────────────────────
 
 def test_failed_review_rerun_still_opens_a_pr(pipeline, monkeypatch):
-    """F3: the re-run hit the budget wall and the round-1 fix was deleted."""
+    """The re-run hit the budget wall and the round-1 fix was deleted."""
     # Cap steps so the round-1 Coder succeeds but the re-run cannot finish.
     monkeypatch.setenv("MAX_STEPS", "4")
 

@@ -16,8 +16,9 @@
 #   # 2. Start without rebuilding:
 #   docker-compose up
 #
-#   # 3. Scale workers to handle more issues in parallel:
-#   docker-compose up --scale worker=3
+#   # 3. Handle more issues in parallel: raise --concurrency in the worker's
+#   #    command (below), or in a docker-compose.override.yml. Not
+#   #    `--scale worker=N`: the worker's fixed container_name makes it fail.
 #
 #   # 4. Tear everything down (keep volumes = keep DB data):
 #   docker-compose down
@@ -29,13 +30,34 @@ version: "3.9"
 
 # ── Shared environment ────────────────────────────────────────────────────────
 # These variables are injected into every service that uses x-agent-env.
-# Docker Compose reads your .env file automatically from the project root.
+# Docker Compose reads your .env file automatically from the project root, but
+# only to fill in the ${...} references below: the images contain no .env, so
+# a setting reaches the containers only if it is listed here. Every variable
+# the code reads is listed, except the few that tests/test_compose_env.py
+# names with the reason (it fails when a new one is neither).
+#
+# Compose turns an unset ${NAME} or ${NAME:-} into an empty string. Settings
+# whose code default is not empty therefore always get a non-empty default
+# here, the code's own unless noted: an empty string would crash int() at
+# import, or replace the default (an empty VERIFY_TESTS would switch
+# verification off). The same goes for a variable the worker image sets
+# itself (EMBEDDING_CACHE_DIR): an empty string would replace the image's
+# value. ${NAME:-} is only for settings whose code treats empty as unset.
 x-agent-env: &agent-env
   # ── LLM Provider ──────────────────────────────────────────────────────────
   LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
-  LLM_MODEL: ${LLM_MODEL:-gemini-3.5-flash}
+  # Empty = the provider's own default model (DEFAULT_MODELS in
+  # agent/providers/__init__.py). A default here would name one vendor's model
+  # even after only LLM_PROVIDER is switched to the other vendor.
+  LLM_MODEL: ${LLM_MODEL:-}
+  # Empty = the provider's own fallback model (agent/providers/__init__.py).
+  LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-}
+  LLM_EFFORT: ${LLM_EFFORT:-high}
   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
   GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  ANTHROPIC_MAX_RETRIES: ${ANTHROPIC_MAX_RETRIES:-1}
+  GEMINI_MAX_RETRIES: ${GEMINI_MAX_RETRIES:-1}
+  GEMINI_RETRY_BASE_DELAY: ${GEMINI_RETRY_BASE_DELAY:-2.0}
 
   # Multi-agent role overrides
   PLANNER_PROVIDER: ${PLANNER_PROVIDER:-}
@@ -44,14 +66,22 @@ x-agent-env: &agent-env
   CODER_MODEL: ${CODER_MODEL:-}
   REVIEWER_PROVIDER: ${REVIEWER_PROVIDER:-}
   REVIEWER_MODEL: ${REVIEWER_MODEL:-}
+  PLANNER_RETRIEVAL_K: ${PLANNER_RETRIEVAL_K:-10}
+  PLANNER_TOKEN_BUDGET: ${PLANNER_TOKEN_BUDGET:-6000}
+  MAX_REVIEW_ROUNDS: ${MAX_REVIEW_ROUNDS:-2}
 
   # ── GitHub ────────────────────────────────────────────────────────────────
   GITHUB_TOKEN: ${GITHUB_TOKEN:-}
   GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+  # Empty = github.com. GitHub Enterprise: e.g. https://ghe.example.com/api/v3
+  GITHUB_API_URL: ${GITHUB_API_URL:-}
 
   # ── Security & Allowlist ──────────────────────────────────────────────────
   AGENT_API_TOKEN: ${AGENT_API_TOKEN:-}
   AGENT_REPO_ALLOWLIST: ${AGENT_REPO_ALLOWLIST:-}
+  # POST /runs rate limit: starts per window, per client, per API process.
+  RUNS_RATE_LIMIT: ${RUNS_RATE_LIMIT:-10}
+  RUNS_RATE_WINDOW_S: ${RUNS_RATE_WINDOW_S:-60}
 
   # ── Budget ────────────────────────────────────────────────────────────────
   MAX_STEPS: ${MAX_STEPS:-30}
@@ -59,6 +89,27 @@ x-agent-env: &agent-env
   MAX_TOTAL_TOKENS: ${MAX_TOTAL_TOKENS:-500000}
   MAX_WALLCLOCK_S: ${MAX_WALLCLOCK_S:-1800}
   COMMENT_ON_START: ${COMMENT_ON_START:-true}
+
+  # ── Verification ──────────────────────────────────────────────────────────
+  VERIFY_TESTS: ${VERIFY_TESTS:-true}
+
+  # ── Retrieval and embeddings ──────────────────────────────────────────────
+  REPO_MAP_TOKENS: ${REPO_MAP_TOKENS:-1500}
+  # Empty = no relevance floor.
+  RETRIEVAL_MAX_DISTANCE: ${RETRIEVAL_MAX_DISTANCE:-}
+  EMBED_MODEL: ${EMBED_MODEL:-all-MiniLM-L6-v2}
+  EMBED_TOKEN_LIMIT: ${EMBED_TOKEN_LIMIT:-256}
+  # true runs the model's own code from Hugging Face inside the worker; see
+  # .env.example before turning it on.
+  EMBED_TRUST_REMOTE_CODE: ${EMBED_TRUST_REMOTE_CODE:-false}
+  EMBED_MODEL_REVISION: ${EMBED_MODEL_REVISION:-}
+  # A path inside the worker container that its user (appuser) can write. The
+  # default is the directory docker/worker.Dockerfile makes for it: the code
+  # default, agent/.embedding_cache, is in /app, which the worker cannot
+  # write, and an empty value here would replace the image's setting. The
+  # cache lasts as long as the container; mount a volume at the path to keep
+  # it across recreates.
+  EMBEDDING_CACHE_DIR: ${EMBEDDING_CACHE_DIR:-/var/agent/embedding-cache}
 
   # ── Infrastructure ────────────────────────────────────────────────────────
   # NOTE: these point to the Docker service names, NOT localhost!
@@ -68,11 +119,30 @@ x-agent-env: &agent-env
 
   # ── Sandbox ───────────────────────────────────────────────────────────────
   # Off by default. Read by app/main.py to decide whether webhook-triggered runs
-  # execute tests in the hardened container (plan2.md §10, D10). Turning it on is
-  # a config change only — but the host needs a Docker daemon, and the sandbox
-  # image must carry the target repo's test deps (D9).
+  # execute tests in the hardened container. Turning it on takes more than this
+  # flag: the host needs a Docker daemon, the worker needs access to its socket
+  # (DOCKER_GID, see the worker service), and the sandbox image must carry the
+  # target repo's test deps: the sandbox has no network to install them
+  # (docs/deployment.md, section 6.4).
   USE_SANDBOX: ${USE_SANDBOX:-false}
+  # Off by default. true lets the repository's test code run in the worker
+  # container itself where it is most dangerous: a run without the sandbox
+  # while the worker can reach a Docker daemon, and a POST /runs request with
+  # "use_sandbox": false while USE_SANDBOX is on. Both are refused without it.
+  # That code runs with every credential the worker holds and, through the
+  # Docker socket, as root on the host; see .env.example.
+  ALLOW_UNSANDBOXED_RUNS: ${ALLOW_UNSANDBOXED_RUNS:-false}
   SANDBOX_IMAGE: ${SANDBOX_IMAGE:-auto-swe-sandbox:latest}
+  SANDBOX_CPUS: ${SANDBOX_CPUS:-1}
+  SANDBOX_MEMORY: ${SANDBOX_MEMORY:-2g}
+  SANDBOX_PIDS_LIMIT: ${SANDBOX_PIDS_LIMIT:-256}
+  SANDBOX_TIMEOUT_S: ${SANDBOX_TIMEOUT_S:-300}
+  SANDBOX_TMPFS_SIZE: ${SANDBOX_TMPFS_SIZE:-64m}
+  # Empty = the worker's own uid:gid (agent/sandbox.py _default_user).
+  SANDBOX_USER: ${SANDBOX_USER:-}
+  # Names a binary inside the worker image (docker/worker.Dockerfile installs
+  # `docker`), not one on the host.
+  DOCKER_BIN: ${DOCKER_BIN:-docker}
   WORKSPACE_ROOT: /var/agent/workspaces
 
   # ── API ───────────────────────────────────────────────────────────────────
@@ -86,9 +156,14 @@ volumes:
     # Without this, every `docker-compose down` would wipe your run history.
   redis_data:
     # Persists Redis data so in-flight tasks survive a Redis restart.
-  agent_workspaces:
-    # Shared volume between the host and worker containers.
-    # Agent clones repos here; bind-mounting gives visibility from the host.
+  # NOTE: workspaces are deliberately NOT a named volume. The sandbox
+  # (agent/sandbox.py) starts SIBLING containers via the host's Docker socket
+  # and bind-mounts `/var/agent/workspaces/<run>/repo` — a path the HOST
+  # daemon resolves on the HOST filesystem. With a named volume that host
+  # path does not exist, so Docker silently creates an empty directory and
+  # the sandbox runs pytest against nothing. The worker therefore uses a
+  # same-path bind mount (see the worker service) so the path means the same
+  # thing on the host and in the container.
 
 
 # ── Network ───────────────────────────────────────────────────────────────────
@@ -96,7 +171,9 @@ networks:
   agent_net:
     # All services share this private bridge network.
     # The API and Worker can reach postgres/redis by service name.
-    # Nothing outside this Compose stack can reach postgres or redis directly.
+    # From outside the stack only the host itself reaches postgres and redis,
+    # on 127.0.0.1 (their ports below). Inside it, so can anything the worker
+    # runs, which with USE_SANDBOX=false includes the target repo's tests.
     driver: bridge
 
 
@@ -215,12 +292,35 @@ services:
       <<: *agent-env
       # PYTHONPATH must include /app so `from agent.xxx import` resolves.
       PYTHONPATH: /app
+    # Access to the mounted Docker socket, which the sandbox needs. The worker
+    # runs as appuser, which is in no docker group, so it cannot use the socket
+    # until this adds the host group that owns it: set DOCKER_GID in .env to
+    # the output of `stat -c %g /var/run/docker.sock` on the host, then
+    # recreate the worker. Unset, it adds appuser's own group (1001, from
+    # docker/worker.Dockerfile), which grants nothing appuser lacks: 1001 is
+    # already its primary group. So if the host's socket happens to be owned
+    # by GID 1001 (a docker group made with a plain `groupadd docker` on a host
+    # whose first user has 1000 can get that GID), the worker reaches it with
+    # DOCKER_GID unset too. The socket is root on the host for every process in
+    # this container, so set DOCKER_GID only with USE_SANDBOX=true, which keeps
+    # test code out of the worker. A run that would put test code in the worker
+    # while it can reach the socket, however it got access, is refused
+    # (sandbox_required) unless ALLOW_UNSANDBOXED_RUNS=true.
+    group_add:
+      - "${DOCKER_GID:-1001}"
     volumes:
       # Mount the Docker socket so the worker can spin up sandbox containers.
-      # In production, use a dedicated socket with tighter ACLs.
+      # Whoever can use it is root on the host (docs/sandbox.md, "The Docker
+      # socket").
       - /var/run/docker.sock:/var/run/docker.sock
-      # Shared workspace volume — cloned repos land here.
-      - agent_workspaces:/var/agent/workspaces
+      # Shared workspaces as a SAME-PATH bind mount (host path == container
+      # path). Required for USE_SANDBOX=true: the sandbox container is a
+      # sibling started through the host daemon, so its bind-mount source is
+      # resolved on the host — the path must hold the same files there.
+      # WORKSPACES_HOST_DIR overrides the host side, for a machine where
+      # /var/agent is not writable, and only with USE_SANDBOX=false: with the
+      # sandbox on, the host side must be this same path.
+      - ${WORKSPACES_HOST_DIR:-/var/agent/workspaces}:/var/agent/workspaces
     depends_on:
       postgres:
         condition: service_healthy
@@ -228,7 +328,8 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    # Override the CMD to also set PYTHONPATH inline (belt + braces).
+    # Replaces the image's CMD (docker/worker.Dockerfile), so this is where
+    # --concurrency, the number of issues the worker runs at once, is set.
     command:
       - "celery"
       - "-A"

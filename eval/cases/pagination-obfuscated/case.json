@@ -1,0 +1,5 @@
+{
+  "issue": "Resolve GitHub issue #2 in repository eval/case-2.\n\nTitle: Splitting a list into fixed-size batches silently drops the final short batch\n\nIssue description:\nSomewhere in this codebase there is a helper that splits a list of items into\nconsecutive fixed-size batches. When the number of items is not an exact\nmultiple of the batch size, the final short batch is silently missing from the\nresult — callers see truncated result sets. With 5 items and a batch size of\n2, we get two batches of two and the fifth item vanishes.\n\nI am deliberately not naming the function — our code has unhelpful internal\nnames. Locate the responsible helper from its behaviour, fix it so the final\npartial batch is included, and add a regression test.",
+  "expect_files": ["zq_core.py"],
+  "notes": "Obfuscated twin of pagination-offbyone: identical bug, meaningless identifiers, behaviour-only issue text. Compares name-dependent vs structure-dependent localization (experiment E3 in docs/evaluation.md)."
+}
