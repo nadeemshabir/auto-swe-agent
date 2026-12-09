@@ -1,6 +1,6 @@
 """
 tests/test_retrieval_redesign.py
-Tests for the retrieval redesign (docs/master-plan.md §2):
+Tests for the retrieval redesign (described in docs/retrieval.md):
 
   R1  agent/repomap.py     — structural map: defs/refs graph, personalized
                             PageRank, token budget, name-independence
@@ -9,7 +9,8 @@ Tests for the retrieval redesign (docs/master-plan.md §2):
   R4  coder integration    — run_with_plan carries the repo map
   R5  orchestrator         — indexing failure no longer kills the run
   R6  obfuscated eval case — fixture sanity + a structure-guided agent solves
-                            it while a lying agent is still caught
+                            it while a lying agent is still caught, and the
+                            harness gives its Planner the structural map
 """
 
 from __future__ import annotations
@@ -325,3 +326,27 @@ class TestObfuscatedCase:
         r = run_case(case, provider=provider, use_planner=False,
                      use_reviewer=False, use_retrieval=False, max_steps=3)
         assert r.false_completion
+
+    def test_harness_gives_the_planner_the_structural_map(self, case, monkeypatch):
+        """Experiment E3's premise, in the harness as in production: with a
+        name-free issue the Planner gets no KNOWN LOCATIONS but does get the
+        repo map, which ranks the buggy file first."""
+        import agent.planner as planner_mod
+        from agent.schemas import PlannerOutput
+        from eval.harness import run_case
+
+        seen = []
+
+        def spy_planner(issue_text, workspace, **kw):
+            seen.append(kw)
+            return PlannerOutput(plan_steps=["fix the batching helper"]), U
+
+        monkeypatch.setattr(planner_mod, "run_planner", spy_planner)
+        run_case(case, provider=ScriptedProvider([
+            LLMResponse(text="Done.", stop_reason="end_turn", usage=U, tool_calls=[]),
+        ]), use_reviewer=False, use_retrieval=False, max_steps=3)
+
+        assert seen, "the Planner was not called"
+        assert seen[0]["known_locations"] == ""
+        assert seen[0]["repo_map"].startswith("zq_core.py:")
+        assert "def zq1(aa, bb)" in seen[0]["repo_map"]
