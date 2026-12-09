@@ -111,8 +111,76 @@ log shows each stage as it starts.
 
 <details>
 <summary><b>Full sequence diagram</b></summary>
-<br>
-<img src="docs/images/architecture-sequence.png" alt="End-to-end sequence diagram">
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant GH as GitHub
+    participant API as FastAPI gateway<br/>(app/main.py)
+    participant W as Celery worker<br/>(workers/tasks.py)
+    participant DB as PostgreSQL
+    participant WS as Workspace<br/>(git, locate, map, index)
+    participant T as Test runs<br/>(sandbox, or worker if off)
+    participant PL as Planner
+    participant CO as Coder
+    participant RV as Reviewer
+
+    GH->>API: issue event (HMAC-signed webhook)
+    API->>API: verify signature
+    API->>DB: record delivery, drop duplicates
+    API->>API: actionable issue? repo in allowlist?
+    API->>W: run_issue(repo, issue, use_sandbox, run_id) via Redis
+    API-->>GH: 202 Accepted
+    W->>DB: insert run (running), skip if one is already active
+    break repo not in AGENT_REPO_ALLOWLIST
+        Note over W: ends as repo_not_allowed before touching the repo
+    end
+    W->>GH: fetch the issue
+    break sandbox off while the worker can reach Docker
+        W->>GH: comment sandbox_required, nothing was run
+    end
+    W->>GH: comment "on it"
+    W->>WS: clone, create branch agent/issue-N
+    opt use_sandbox
+        W->>T: start container (no network, read-only, non-root)
+    end
+    W->>WS: exact locations, repo map, semantic index
+    W->>T: baseline test run
+    W->>PL: issue + exact locations + repo map
+    PL->>WS: retrieve code
+    PL-->>W: plan
+    W->>DB: planner step
+    W->>GH: comment the plan
+    W->>CO: task + plan
+    loop tool calls until done or budget spent
+        CO->>WS: search, grep, read, edit
+        CO->>T: run_tests
+    end
+    CO-->>W: result
+    W->>DB: coder steps
+    opt the Coder produced a fix
+        W->>T: verification run, compared with the baseline
+        loop up to MAX_REVIEW_ROUNDS reviews
+            W->>WS: freeze sandbox, capture diff
+            W->>RV: diff + verification verdict
+            RV-->>W: approve or request changes
+            W->>DB: review step
+            opt changes requested and a round left
+                W->>CO: feedback
+                CO->>T: run_tests
+                W->>T: verification run again
+            end
+        end
+        W->>WS: freeze sandbox, check for unreviewed changes or commits
+        W->>GH: commit, push, open or update the PR
+    end
+    W->>GH: comment the result on the issue
+    W->>T: remove the container (sandbox only)
+    W->>WS: drop the index, delete the workspace
+    W->>DB: final status, PR URL, cost
+    Note over T: baseline and verification runs need VERIFY_TESTS (on by default)
+```
+
 </details>
 
 ---
