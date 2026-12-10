@@ -36,11 +36,13 @@ provider is a self-contained adapter selected at runtime by config.
 | `ANTHROPIC_API_KEY` | Claude credential | — |
 | `GEMINI_API_KEY` | Gemini credential (`GOOGLE_API_KEY` also works, but docker-compose passes only `GEMINI_API_KEY`) | — |
 | `ANTHROPIC_MAX_RETRIES` / `GEMINI_MAX_RETRIES` | retries inside the adapter before it raises `ProviderError` | `1` (default) |
+| `GEMINI_THINKING_BUDGET` | tokens a Gemini model may spend thinking per call, given on top of the call's output cap; `0` = the model's default, where thinking shares the cap | `2048` (default) |
 
 There is no output-cap variable. The caps are set in code: 8,192 tokens per
 Coder call (`ReActAgent(max_output_tokens=...)`), 2,048 for the Planner and
 1,024 for the Reviewer (the `max_tokens` arguments of `run_planner` and
-`run_reviewer`). Under docker-compose, `.env` only fills in
+`run_reviewer`). They bound the answer: on Gemini the thinking budget is
+added on top (see the Gemini adapter below). Under docker-compose, `.env` only fills in
 `docker-compose.yml`, whose `x-agent-env` block passes each of these
 variables except `GOOGLE_API_KEY` to the containers; see
 [deployment.md](deployment.md) §4.1.
@@ -217,8 +219,21 @@ message history is in the vendor's native format.
   (automatic function calling disabled so the loop keeps control).
 - `client.models.generate_content(model, contents, config)` where `config =
   types.GenerateContentConfig(system_instruction=…, tools=[types.Tool(
-  function_declarations=[…])], max_output_tokens=…,
+  function_declarations=[…])], max_output_tokens=…, thinking_config=…,
   automatic_function_calling=AutomaticFunctionCallingConfig(disable=True))`.
+- Thinking: a reasoning model's thinking counts against `max_output_tokens`.
+  Left to its default, `gemini-3.1-pro-preview` spent about 1,960 of the
+  Planner's 2,048 tokens thinking and stopped at the limit mid-JSON, so the
+  role fell back to another model on every run; with a limit of 8,192 it
+  thought for 7,754. The adapter sends `ThinkingConfig(thinking_budget=
+  GEMINI_THINKING_BUDGET)` (default 2,048) and sets `max_output_tokens` to the
+  caller's `max_tokens` plus the budget plus 25%, since the budget is a target
+  the model can overshoot. `max_tokens` so stays room for the answer. Models
+  that do not think (`gemini-1.*`, `gemini-2.0*`) get neither, and
+  `GEMINI_THINKING_BUDGET=0` turns both off. A response that still stops at
+  the limit is logged with its thinking and answer token counts, and the
+  Planner then goes straight to its fallback model instead of nudging for
+  JSON with the same limit.
 - Our `{name, description, input_schema}` tools → `types.FunctionDeclaration(
   parameters_json_schema=…)` (falls back to `parameters=` on older SDKs).
 - `messages` is a `list[types.Content]` with roles `user` | `model`; tool
@@ -228,7 +243,9 @@ message history is in the vendor's native format.
   optional call `id`: it assigns its own (`<name>-<i>`) and sends results back
   by function name only.
 - Response → `response.function_calls`,
-  `response.usage_metadata.{prompt,candidates}_token_count`. The text is
+  `response.usage_metadata.{prompt,candidates,thoughts}_token_count`; usage's
+  output tokens are the answer's plus the thinking's, which Gemini bills at the
+  output rate, so costs and the `MAX_USD` and token caps include thinking. The text is
   joined from the first candidate's parts, **skipping `thought` parts**:
   otherwise a reasoning model's chain of thought lands in the text and breaks
   the JSON the Planner and Reviewer parse. Stop reasons: tool calls →

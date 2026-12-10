@@ -12,6 +12,11 @@ Mapping to the provider-neutral interface (agent/providers/base.py):
     response.function_calls -> ToolCall
     tool_result_message() -> Content(role="tool", parts=[Part.from_function_response])
     count_tokens()        -> client.models.count_tokens(...).total_tokens
+    max_tokens            -> max_output_tokens, plus the thinking budget
+                             (ThinkingConfig(thinking_budget=...)) and a margin
+                             on models that think, so max_tokens stays room
+                             for the answer (GEMINI_THINKING_BUDGET)
+    Usage.output_tokens   -> candidates_token_count + thoughts_token_count
 
 Credentials resolve from GEMINI_API_KEY (or GOOGLE_API_KEY). The model is the
 one get_provider() passes in (LLM_MODEL or a role's <ROLE>_MODEL, resolved in
@@ -42,6 +47,31 @@ log = logging.getLogger("agent.providers.gemini")
 _MAX_RETRIES = int(os.getenv("GEMINI_MAX_RETRIES", "1"))
 _RETRY_BASE_DELAY = float(os.getenv("GEMINI_RETRY_BASE_DELAY", "2.0"))
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503}
+
+# Thinking. Gemini's reasoning models think before they answer, and the
+# thinking counts against max_output_tokens. Left to its default,
+# gemini-3.1-pro-preview spent ~1,960 of the Planner's 2,048 tokens thinking and
+# stopped at the limit (MAX_TOKENS) mid-JSON, twice in a row, and given 8,192 it
+# thought for 7,754: its thinking grows to fill whatever limit it is given, so
+# a bigger max_tokens alone does not fix it. The adapter therefore caps the
+# thinking (thinking_budget) and adds that cap on top of the caller's
+# max_tokens, which keeps meaning room for the answer, as it does for the
+# Anthropic adapter. The budget is a target, not a hard limit (1,196 thinking
+# tokens were seen on a budget of 1,024), hence the margin.
+# 0 sends no budget and adds nothing: the model's own default, where thinking
+# and answer share max_tokens.
+GEMINI_THINKING_BUDGET = int(os.getenv("GEMINI_THINKING_BUDGET", "2048"))
+_THINKING_MARGIN = 0.25
+
+# Models that do not think reject a thinking_config.
+_NON_THINKING_PREFIXES = ("gemini-1.", "gemini-2.0")
+
+
+def _thinking_budget(model: str) -> int:
+    """The thinking budget to send for `model`, or 0 to send none."""
+    if GEMINI_THINKING_BUDGET <= 0 or model.startswith(_NON_THINKING_PREFIXES):
+        return 0
+    return GEMINI_THINKING_BUDGET
 
 
 # Approximate input / output price per 1M tokens, for the budget USD cap only.
@@ -120,10 +150,16 @@ class GeminiProvider:
         max_tokens: int,
     ) -> LLMResponse:
         types = self._types
+        thinking_budget = _thinking_budget(self.model)
+        output_limit = max_tokens
+        if thinking_budget:
+            output_limit += thinking_budget + int(thinking_budget * _THINKING_MARGIN)
         try:
             config = types.GenerateContentConfig(
                 system_instruction=system or None,
-                max_output_tokens=max_tokens,
+                max_output_tokens=output_limit,
+                thinking_config=(types.ThinkingConfig(thinking_budget=thinking_budget)
+                                 if thinking_budget else None),
                 tools=[self._tool(tools)] if tools else None,
                 automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             )
@@ -179,11 +215,24 @@ class GeminiProvider:
             for i, fc in enumerate(resp.function_calls or []):
                 tool_calls.append(ToolCall(id=f"{fc.name}-{i}", name=fc.name, args=dict(fc.args or {})))
 
+            # Thinking is billed at the output rate, and candidates_token_count
+            # leaves it out, so it is added here: otherwise the run's cost, the
+            # MAX_USD cap and the token caps never see it.
+            meta = resp.usage_metadata
+            answer_tokens = getattr(meta, "candidates_token_count", 0) or 0
+            thinking_tokens = getattr(meta, "thoughts_token_count", 0) or 0
             usage = Usage(
-                input_tokens=getattr(resp.usage_metadata, "prompt_token_count", 0) or 0,
-                output_tokens=getattr(resp.usage_metadata, "candidates_token_count", 0) or 0,
+                input_tokens=getattr(meta, "prompt_token_count", 0) or 0,
+                output_tokens=answer_tokens + thinking_tokens,
             )
             stop_reason = self._stop_reason(candidate, bool(tool_calls))
+            if stop_reason == "max_tokens":
+                log.warning(
+                    "gemini %s stopped at its output limit of %d tokens "
+                    "(%d thinking, %d answer, thinking budget %d)",
+                    self.model, output_limit, thinking_tokens, answer_tokens,
+                    thinking_budget,
+                )
             raw = candidate.content if candidate is not None else None
         except Exception as e:
             raise ProviderError(f"could not parse Gemini response: {e}") from e

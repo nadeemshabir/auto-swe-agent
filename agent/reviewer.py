@@ -365,7 +365,9 @@ def _attempt(provider, user_text: str, max_tokens: int, budget,
     _accrue(budget, provider, resp.usage)
     review = ReviewerOutput.from_llm_text(resp.text)
     if not review.was_reviewed:
-        log.warning("reviewer[%s]: unparseable output", label)
+        log.warning("reviewer[%s]: unparseable output%s", label,
+                    " (cut off at the token limit)"
+                    if resp.stop_reason == "max_tokens" else "")
     return review, resp.usage, ""
 
 
