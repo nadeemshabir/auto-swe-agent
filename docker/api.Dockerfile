@@ -43,20 +43,19 @@ WORKDIR /app
 # needed here — they live in the worker image only.
 COPY requirements.txt .
 
-# Install a trimmed set: FastAPI stack + Celery client + DB driver.
-# We use --no-cache-dir to keep the image lean.
-RUN pip install --no-cache-dir \
-        fastapi>=0.115 \
-        uvicorn[standard]>=0.30 \
-        httpx \
-        celery>=5.3 \
-        redis>=5.0 \
-        sqlalchemy>=2.0 \
-        alembic>=1.13 \
-        psycopg2-binary>=2.9 \
-        python-dotenv \
-        anthropic>=0.40 \
-        google-genai>=1.0
+# Install a trimmed set: FastAPI stack + Celery client + DB driver, at the
+# versions requirements.txt pins, so the api and migrate images run the same
+# library versions as the worker and the tests. Unpinned, a rebuild takes
+# whatever is newest: SQLAlchemy 2.1 made psycopg 3 the default driver for
+# postgresql:// URLs, and with only psycopg2 installed the migrate container
+# failed and the api never started. The count check fails the build if a
+# package here loses its pin in requirements.txt.
+ARG API_PACKAGES="fastapi uvicorn.standard. httpx celery redis sqlalchemy alembic psycopg2-binary python-dotenv anthropic google-genai"
+RUN pattern="^($(echo $API_PACKAGES | tr ' ' '|'))==" \
+    && grep -iE "$pattern" requirements.txt > /tmp/api-requirements.txt \
+    && test "$(wc -l < /tmp/api-requirements.txt)" -eq "$(echo $API_PACKAGES | wc -w)" \
+    && pip install --no-cache-dir -r /tmp/api-requirements.txt \
+    && rm /tmp/api-requirements.txt
 
 # ── Application source ────────────────────────────────────────────────────────
 # Copy the source packages the API needs. We deliberately exclude venv/,
