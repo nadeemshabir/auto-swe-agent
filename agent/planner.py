@@ -366,6 +366,14 @@ def _attempt(provider, user_text: str, max_tokens: int, budget,
     if plan.plan_steps:
         return plan, usage, resp.text
 
+    # Cut off at the output limit: a nudge would make the same call with the
+    # same limit and be cut off again, so give up on this model now and let the
+    # caller try the fallback.
+    if resp.stop_reason == "max_tokens":
+        log.warning("planner[%s/%s]: output cut off at the token limit — not "
+                    "nudging", label, model)
+        return plan, usage, resp.text
+
     # Unparseable — nudge once for raw JSON before giving up on this model,
     # unless that first call used up the budget.
     cap = _budget_exhausted(budget)
