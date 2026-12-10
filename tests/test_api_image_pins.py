@@ -10,6 +10,13 @@ image had only psycopg2, and on the next deploy the migrate container failed
 and the api never started. The image now takes those packages' lines from
 requirements.txt, and these tests hold it to that.
 
+Pinning the top-level packages was not enough: kombu, which Celery pulls in,
+is not pinned, and kombu 5.7 stopped declaring `packaging` while its Redis
+transport still imports it. The api image had no `packaging`, so every
+enqueue (POST /runs and each webhook) failed with a 500. requirements.txt now
+pins `packaging` itself, and the image's build imports the Redis transport and
+the PostgreSQL driver, so such a release fails the build instead of the deploy.
+
 No Docker and no network: the Dockerfile's install step runs under /bin/sh
 against the real requirements.txt with a stub pip.
 """
@@ -20,6 +27,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -90,6 +98,7 @@ def test_install_step_installs_the_pinned_lines(tmp_path):
     assert all("==" in l for l in installed)
     assert any(l.startswith("sqlalchemy==2.0.") for l in installed), installed
     assert any(l.startswith("psycopg2-binary==") for l in installed), installed
+    assert any(l.startswith("packaging==") for l in installed), installed
 
 
 def test_install_step_fails_when_a_package_loses_its_pin(tmp_path):
@@ -108,3 +117,14 @@ def test_install_step_fails_when_a_package_loses_its_pin(tmp_path):
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "API_PACKAGES": packages}
     r = subprocess.run(["/bin/sh", "-c", script], cwd=work, env=env)
     assert r.returncode != 0
+
+
+def test_build_imports_the_celery_transport_and_the_postgres_driver():
+    """The import check runs in the image build, and works with the pins."""
+    lines = _logical_lines(API_DOCKERFILE.read_text())
+    checks = [l for l in lines if l.startswith("RUN python -c ") and "kombu.transport.redis" in l]
+    assert len(checks) == 1, "docker/api.Dockerfile must import kombu's Redis transport at build time"
+    code = re.match(r'RUN python -c "(.+)"$', checks[0].strip()).group(1)
+    assert "create_engine('postgresql://" in code
+    # Same code, against this environment's packages (installed from requirements.txt).
+    subprocess.run([sys.executable, "-c", code], check=True)

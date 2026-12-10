@@ -50,12 +50,18 @@ COPY requirements.txt .
 # postgresql:// URLs, and with only psycopg2 installed the migrate container
 # failed and the api never started. The count check fails the build if a
 # package here loses its pin in requirements.txt.
-ARG API_PACKAGES="fastapi uvicorn.standard. httpx celery redis sqlalchemy alembic psycopg2-binary python-dotenv anthropic google-genai"
+ARG API_PACKAGES="fastapi uvicorn.standard. httpx celery redis packaging sqlalchemy alembic psycopg2-binary python-dotenv anthropic google-genai"
 RUN pattern="^($(echo $API_PACKAGES | tr ' ' '|'))==" \
     && grep -iE "$pattern" requirements.txt > /tmp/api-requirements.txt \
     && test "$(wc -l < /tmp/api-requirements.txt)" -eq "$(echo $API_PACKAGES | wc -w)" \
     && pip install --no-cache-dir -r /tmp/api-requirements.txt \
     && rm /tmp/api-requirements.txt
+
+# Fail the build, not the deploy, when a release changes what these import:
+# Celery's Redis transport (kombu 5.7 dropped its `packaging` dependency but
+# still imports it, which broke every enqueue) and the driver SQLAlchemy picks
+# for postgresql:// URLs (create_engine imports it without connecting).
+RUN python -c "import kombu.transport.redis; from sqlalchemy import create_engine; create_engine('postgresql://agent@postgres/auto_swe_agent')"
 
 # ── Application source ────────────────────────────────────────────────────────
 # Copy the source packages the API needs. We deliberately exclude venv/,
