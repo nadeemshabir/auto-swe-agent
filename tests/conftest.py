@@ -306,6 +306,7 @@ class Harness:
                            check=True, capture_output=True)
             subprocess.run(["git", "-C", str(dest), "config", "user.email", "a@a.c"], check=True)
             subprocess.run(["git", "-C", str(dest), "config", "user.name", "agent"], check=True)
+            gh.ignore_run_artifacts(dest)       # as the real clone() does
             return dest
 
         def fake_submit(workspace, *, repo, branch, base, title, body, **k):

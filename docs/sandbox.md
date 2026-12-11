@@ -158,7 +158,7 @@ What the sandbox does not cover:
 
 - **The host kernel.** Plain Docker shares it with the container. For hostile code, the upgrade path is a stronger runtime such as gVisor or Kata ([Design notes](#design-notes--upgrade-path)).
 - **The Docker daemon.** The worker needs its socket to start the containers, and that socket is root on the host ([The Docker socket](#the-docker-socket)).
-- **The workspace.** It is mounted writable, so files the tests create or change are committed with the agent's edits (`git add -A`). The Reviewer's diff is taken after each verification run, so it shows them, and so does the PR; the agent opens PRs and never merges them.
+- **The workspace.** It is mounted writable, so files the tests create or change are committed with the agent's edits (`git add -A`), except bytecode and test caches, which the clone ignores ([github.md](github.md#ignore_run_artifacts--what-running-the-code-writes-stays-out-of-the-pr)). The Reviewer's diff is taken after each verification run, so it shows them, and so does the PR; the agent opens PRs and never merges them.
 - **The model's input.** Issue text and repository content can try to steer the model. The code it writes runs only in the container and its file tools cannot touch `.git`, but whatever it writes into the workspace goes into the PR. The budget caps bound what one run can spend, though webhook-triggered runs are not rate limited ([deployment.md](deployment.md) §6.2).
 
 ### Trusted mode: what is still protected
