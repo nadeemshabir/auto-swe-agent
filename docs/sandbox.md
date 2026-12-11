@@ -33,7 +33,7 @@ Every one of these is enforced on the container at launch (`Sandbox._run_args`),
 | **Resource caps** | `--pids-limit`, `--memory`, `--cpus` | Stops fork bombs, OOM, and CPU exhaustion. |
 | **Wall-clock kill** | in-container `timeout` + outer backstop | No infinite loops; a runaway command is killed. |
 | **Frozen between commands** | `docker pause` after each command, `docker unpause` before the next | Nothing a test leaves running can touch the workspace while the host reads, stages or commits it. |
-| **No secrets** | `--env HOME=/tmp`, nothing else | The container gets none of the worker's environment, only a writable home (plus the image's own `ENV`); `docker exec` adds nothing. |
+| **No secrets** | `--env HOME=/tmp` and `--env PYTHONDONTWRITEBYTECODE=1`, nothing else | The container gets none of the worker's environment, only a writable home and the switch that keeps Python from writing `.pyc` files into the workspace (plus the image's own `ENV`); `docker exec` adds nothing. |
 
 The `python -m agent.sandbox` self-test checks these live against a running daemon ([What the self-test checks](#what-the-self-test-checks)).
 
@@ -150,7 +150,7 @@ The code to guard against is the target repository's own: its test suite, which 
 
 The container's flags are listed under [What the sandbox guarantees](#what-the-sandbox-guarantees) and its limits under [Configuration](#configuration-env). Beyond them:
 
-- **Its environment.** The container gets `HOME=/tmp` and its image's own `ENV`, nothing from the worker. The docker CLI that the worker runs (`docker_available()`, every `Sandbox` command, and the workspace `chmod`) gets a scrubbed copy of the worker's environment (`_docker_env()`, the `agent/envscrub.py` rules): `PATH`, `HOME`, the proxy variables, `SSH_AUTH_SOCK` and every `DOCKER_*` variable pass, nothing named like a secret does. A `DOCKER_*` variable passes whatever its name, and an exec'd docker CLI can be read through `/proc/<pid>/environ` by any process of the worker's user, so keep no secret in one.
+- **Its environment.** The container gets `HOME=/tmp`, `PYTHONDONTWRITEBYTECODE=1` and its image's own `ENV`, nothing from the worker. The docker CLI that the worker runs (`docker_available()`, every `Sandbox` command, and the workspace `chmod`) gets a scrubbed copy of the worker's environment (`_docker_env()`, the `agent/envscrub.py` rules): `PATH`, `HOME`, the proxy variables, `SSH_AUTH_SOCK` and every `DOCKER_*` variable pass, nothing named like a secret does. A `DOCKER_*` variable passes whatever its name, and an exec'd docker CLI can be read through `/proc/<pid>/environ` by any process of the worker's user, so keep no secret in one.
 - **Frozen while the host works.** The container is paused whenever no command runs in it, and `run_issue` checks with `ensure_frozen()` before every host-side git step that stages the workspace; a container that can be neither frozen nor stopped ends the run as `sandbox_error` before anything is committed ([Frozen between commands](#frozen-between-commands)).
 - **Hardened host-side work.** What the container wrote is read on the host by the Coder's file tools, which check the file they actually opened, and by the indexers, which skip symlinks and special files; host-side git removes nested repositories and runs nothing that the workspace configures ([Host-side git](#host-side-git)).
 

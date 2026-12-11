@@ -745,3 +745,50 @@ def test_ignore_run_artifacts_keeps_what_the_exclude_list_held(isolated_git, tmp
     lines = exclude.read_text().splitlines()
     assert lines[0] == "local-notes.txt"
     assert set(gh.RUN_ARTIFACT_PATTERNS) <= set(lines)
+
+
+def _repo_that_tracks_its_bytecode(remote, tmp_path) -> tuple[Path, bytes]:
+    """A clone whose repository tracks __pycache__/app.*.pyc next to a test,
+    as test-repo did after the agent's first PRs committed its bytecode. The
+    checkout gives app.py a new mtime, so the tracked .pyc is stale: any
+    import that may write bytecode rewrites it."""
+    ws = gh.clone(REPO, tmp_path / "ws", token=TOKEN)
+    gh.create_branch(ws, BRANCH)
+    (ws / "test_app.py").write_text("import app\n\ndef test_x():\n    assert app.x == 0\n")
+    _run([sys.executable, "-m", "compileall", "-q", "app.py"], cwd=ws, check=True)
+    _sh("-C", str(ws), "add", "-f", ".")
+    _sh("-C", str(ws), "commit", "-qm", "track bytecode")
+    pyc = next((ws / "__pycache__").glob("app.*.pyc"))
+    st = (ws / "app.py").stat()
+    os.utime(ws / "app.py", (st.st_atime, st.st_mtime + 100))
+    return ws, pyc.read_bytes()
+
+
+def test_a_test_run_writes_no_bytecode(monkeypatch, tmp_path):
+    """Whatever the worker's own environment says."""
+    import agent.loop as loop_mod
+
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    code, out = loop_mod._run_host_tests(
+        [sys.executable, "-c",
+         "import os, sys; print(os.environ.get('PYTHONDONTWRITEBYTECODE'), sys.dont_write_bytecode)"],
+        tmp_path, timeout=60)
+    assert (code, out.strip()) == (0, "1 True")
+
+
+def test_a_test_run_leaves_tracked_bytecode_as_it_was(remote, tmp_path, monkeypatch):
+    """Ignoring bytecode covers only untracked files. In a repository that
+    tracks it, every test run rewrote the stale .pyc, and the change went
+    into the diff and the PR (test-repo's PR #37 held three)."""
+    import agent.loop as loop_mod
+
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    ws, before = _repo_that_tracks_its_bytecode(remote, tmp_path)
+
+    code, out = loop_mod.run_test_suite(ws)
+
+    assert code == 0, out
+    assert next((ws / "__pycache__").glob("app.*.pyc")).read_bytes() == before
+    assert sorted(p.name for p in ws.rglob("*.pyc")) == [
+        next((ws / "__pycache__").glob("app.*.pyc")).name]      # nothing new written
+    assert not gh.has_uncommitted_changes(ws)

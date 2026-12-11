@@ -484,7 +484,7 @@ and the verification runs.
 | Not root, no capabilities, can't regain privileges | `--user`, `--cap-drop ALL`, `no-new-privileges` |
 | Resource limits | `--cpus`, `--memory`, `--pids-limit` |
 | `.git` hidden from test code | read-only tmpfs over `/work/.git` |
-| None of the worker's environment | only `HOME=/tmp` is passed in |
+| None of the worker's environment | only `HOME=/tmp` and `PYTHONDONTWRITEBYTECODE=1` are passed in |
 
 Between commands the container is paused, so nothing a test leaves running can
 touch the workspace while the worker reads, stages or commits it. If it can be
