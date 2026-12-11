@@ -190,9 +190,9 @@ def test_an_injected_runner_is_handed_the_same_environment(worker_env, tmp_path,
 
 def test_the_container_is_handed_nothing_from_the_worker_environment(worker_env, tmp_path):
     """`docker run` gives a container only the variables its command line
-    names, and a bare `--env NAME` would copy the CLI's own value. The one
-    named is HOME=/tmp, with its value; `docker exec` names none, and no
-    command line carries a secret."""
+    names, and a bare `--env NAME` would copy the CLI's own value. The two
+    named are HOME=/tmp and PYTHONDONTWRITEBYTECODE=1, with their values;
+    `docker exec` names none, and no command line carries a secret."""
     calls: list = []
     _drive_a_sandbox(tmp_path, runner=_recording_runner(calls))
 
@@ -200,7 +200,8 @@ def test_the_container_is_handed_nothing_from_the_worker_environment(worker_env,
     assert {argv[1] for argv in docker_calls} >= {"run", "exec"}
     for argv in docker_calls:
         named = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg in ("-e", "--env")]
-        assert named == (["HOME=/tmp"] if argv[1] == "run" else []), argv
+        expected = ["HOME=/tmp", "PYTHONDONTWRITEBYTECODE=1"] if argv[1] == "run" else []
+        assert named == expected, argv
         assert not any(arg.startswith("--env") and arg != "--env" for arg in argv), argv
         assert not any(value in arg for arg in argv for value in SECRETS.values()), argv
 

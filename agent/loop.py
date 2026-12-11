@@ -138,8 +138,15 @@ def _run_host_tests(cmd: list[str], workspace: Path, timeout: float) -> tuple[in
     # worker's environment: the container is given only HOME=/tmp, and the
     # docker CLI a scrubbed copy (agent/sandbox.py, _docker_env). This is
     # the single highest-value line in this file.
+    # PYTHONDONTWRITEBYTECODE=1: the run writes no .pyc, as in the sandbox.
+    # Python rewrites a module's bytecode whenever the source's mtime
+    # changed, which every checkout does, and pytest writes its rewritten
+    # test modules. The clone ignores untracked bytecode
+    # (agent.github.ignore_run_artifacts), but in a repository that tracks
+    # its __pycache__ every rewritten .pyc went into the diff and the PR.
     proc = subprocess.Popen(cmd, cwd=str(workspace), stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=_scrubbed_env(),
+                            stderr=subprocess.PIPE,
+                            env={**_scrubbed_env(), "PYTHONDONTWRITEBYTECODE": "1"},
                             start_new_session=True)
     deadline = time.monotonic() + timeout
     try:

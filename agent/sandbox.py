@@ -17,7 +17,8 @@ Isolation guarantees (see docs/sandbox.md), all enforced on the container:
   • --pids-limit / --memory / --cpus   resource caps (fork-bomb / OOM / CPU)
   • hard wall-clock timeout on every command (in-container `timeout`, plus an
     outer backstop that kills the container)
-  • no secrets: the only env passed in is HOME=/tmp (a writable home)
+  • no secrets: the only env passed in is HOME=/tmp (a writable home) and
+    PYTHONDONTWRITEBYTECODE=1 (no .pyc written into the workspace)
   • frozen between commands (`docker pause`, or killed if it cannot be):
     nothing a command leaves running can touch the workspace while the host
     works on it. If Docker can do neither, the sandbox raises SandboxError.
@@ -258,6 +259,9 @@ class Sandbox:
             "--memory", self.memory,                 # OOM guard
             "--cpus", self.cpus,                     # CPU guard
             "--env", "HOME=/tmp",                    # writable HOME (not a secret)
+            # No .pyc written into /work, which a repository that tracks its
+            # __pycache__ would otherwise commit (agent/loop.py, _run_host_tests).
+            "--env", "PYTHONDONTWRITEBYTECODE=1",
         ]
         # Mask the repo's .git dir from untrusted code. Tests that could write
         # .git/hooks/* or set core.fsmonitor in .git/config would get that code
