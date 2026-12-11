@@ -638,7 +638,8 @@ map, requested changes go back to the Coder, and
 `tests/test_eval_harness_parity.py` fails if the two drift apart. Unlike
 production it opens no PR and has no sandbox. The cases, the metrics, and the
 experiments with the decisions they gate are in
-[evaluation.md](evaluation.md#experiments).
+[evaluation.md](evaluation.md#experiments). The first full run resolved all 15
+cases for $0.73 in total; the [README](../README.md#results) has the numbers.
 
 ---
 
@@ -663,8 +664,10 @@ experiments with the decisions they gate are in
   repository's tests run in the worker as its user (section 5). Untrusted
   repositories need `USE_SANDBOX=true` and a sandbox image that carries their
   test dependencies.
-- **No published results yet.** The experiments in section 9 need API keys and
-  have not been run, so there is no fix rate to report.
+- **The evaluation is small and easy.** The one published run resolved all 15
+  cases ([README](../README.md#results)), but each is a tiny repository, it
+  was a single run, and the experiments in section 9 have not been run, so
+  there is no measured contribution for any one stage.
 
 ---
 
