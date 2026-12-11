@@ -7,8 +7,10 @@ is recorded separately, so a **false completion** (the Coder ends its run as
 `completed`, the hidden tests fail) is a metric of its own. The design follows
 SWE-bench at a much smaller scale. Every architectural claim, such as "the
 Planner helps" or "retrieval matters", stays a hypothesis until the harness
-puts a number on it; so far only its mechanics are tested, offline with
-scripted models, and no experiment has been run against a live model.
+puts a number on it. One full run against live models is published in the
+[README](../README.md#results): all fifteen cases resolved, with no false
+completions. None of the [experiments](#experiments) below has been run yet,
+so that run does not show what any single stage adds.
 
 ---
 

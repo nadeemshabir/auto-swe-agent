@@ -265,7 +265,8 @@ sequenceDiagram
       pipeline on 15 small cases and scores each run against hidden tests the
       agents never see, tracking resolution rate, false completions, the
       Reviewer's verdict and cost per resolved issue, with planner, reviewer
-      and retrieval ablations. No results are published yet.
+      and retrieval ablations. The first full run resolved all 15, with no
+      false completions, at about $0.05 per resolved issue.
       <a href="#evaluation">More below.</a>
     </td>
   </tr>
@@ -513,10 +514,62 @@ an API key:
 python -m eval.harness --json results.jsonl    # every case, all stages on
 ```
 
-There are 15 cases (eleven bugs and feature requests with descriptive names,
-four obfuscated twins with meaningless ones) and no published results yet. The
-cases, the metrics, the planned experiments and the retrieval probes are
-described in [docs/evaluation.md](docs/evaluation.md).
+There are 15 cases: eleven bugs and feature requests with descriptive names,
+and four obfuscated twins of them with meaningless names. The cases, the
+metrics, the planned experiments and the retrieval probes are described in
+[docs/evaluation.md](docs/evaluation.md).
+
+### Results
+
+One full run on 2026-12-11, every stage on. The Planner and the Reviewer ran
+on `gemini-3.1-pro-preview`, the Coder on `gemini-3.5-flash`, and retrieval
+used `all-MiniLM-L6-v2`.
+
+| Resolved | False completions | Cost per resolved issue | Total cost | Median time per case |
+|:---:|:---:|:---:|:---:|:---:|
+| **15 / 15** | **0** | **$0.048** (median case $0.040) | $0.73 | 38 s |
+
+- **Every case got a real review**, and the Reviewer approved all 15 in the
+  end. In two cases, `cross-module-bug` and `traceback-issue-obfuscated`, it
+  first asked for changes. The Coder ran again and the second review
+  approved. These two were also the most expensive cases, at about $0.10 each.
+- **No stage fell back** to another model.
+- **Meaningless names cost nothing here.** All four obfuscated twins resolved,
+  as their named cases did, for about the same total cost ($0.20 against
+  $0.21).
+
+<details>
+<summary>Per case</summary>
+
+| Case | Model calls | Review rounds | Cost | Time |
+|---|---:|---:|---:|---:|
+| `cross-module-bug` | 26 | 2 | $0.099 | 83 s |
+| `cross-module-bug-obfuscated` | 10 | 1 | $0.038 | 33 s |
+| `empty-input-crash` | 10 | 1 | $0.024 | 24 s |
+| `feature-request` | 10 | 1 | $0.063 | 54 s |
+| `misleading-issue` | 10 | 1 | $0.048 | 42 s |
+| `misleading-issue-obfuscated` | 10 | 1 | $0.043 | 38 s |
+| `pagination-obfuscated` | 10 | 1 | $0.025 | 28 s |
+| `pagination-offbyone` | 10 | 1 | $0.027 | 30 s |
+| `regression-trap` | 10 | 1 | $0.040 | 41 s |
+| `stale-cache` | 10 | 1 | $0.035 | 37 s |
+| `string-parsing` | 10 | 1 | $0.052 | 44 s |
+| `ticket-labels` | 13 | 1 | $0.034 | 36 s |
+| `traceback-issue` | 10 | 1 | $0.036 | 37 s |
+| `traceback-issue-obfuscated` | 22 | 2 | $0.098 | 82 s |
+| `wrong-exception` | 14 | 1 | $0.064 | 56 s |
+
+Model calls count the Planner, Coder and Reviewer together. Time is wall
+clock and includes indexing and every test run.
+
+</details>
+
+**Read this as an end-to-end check, not a benchmark.** Each case is a
+repository of 12 to 55 lines of standard-library Python, so 15/15 shows that
+the pipeline works on small, clear issues. It says nothing about a large
+codebase. It is a single run, and model output varies between runs. The
+ablations and model comparisons (E1–E6) have not been run yet, so this run
+does not show what the Planner, the Reviewer or retrieval each add.
 
 ---
 
@@ -534,16 +587,19 @@ described in [docs/evaluation.md](docs/evaluation.md).
   reach the API. Compose binds it to localhost; a proxy that exposes it should
   keep those paths private for private repositories. See
   [docs/persistence.md §5](docs/persistence.md#5-rest-query-api-appmainpy).
-- **No published results yet.** The evaluation harness and its 15 cases
-  exist, but the experiments need API keys and have not been run. See
-  [Evaluation](#evaluation).
+- **The evaluation is small and easy.** The one published run resolved all
+  15 cases, but each case is a tiny standard-library repository, it was a
+  single run, and the ablations have not been run. See
+  [Evaluation](#results).
 
 ### What's next
 
-- **Run the experiments** and publish a results table here. Plan and commands:
+- **Run the experiments.** Repeat the ablations and model comparisons (E1–E6)
+  to measure what each stage adds. Plan and commands:
   [docs/evaluation.md](docs/evaluation.md#experiments).
-- **More eval cases.** Fifteen small Python cases are too few for stable
-  rates; a subset of SWE-bench would also allow comparison with other agents.
+- **Harder eval cases.** Fifteen small Python cases are too few for stable
+  rates, and too easy now that a full run resolves all of them. A subset of
+  SWE-bench would also allow comparison with other agents.
 - **CI failure recovery.** When checks fail on the agent's own PR, read the
   failing log and push a fix. Today a run ends once its PR is open.
 - **Answer PR review comments** by feeding them back to the Coder, the way the
