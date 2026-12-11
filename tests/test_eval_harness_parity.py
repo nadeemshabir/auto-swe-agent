@@ -1000,6 +1000,34 @@ def test_hidden_tests_do_not_see_secrets(tmp_path, monkeypatch):
     assert code == 0, out
 
 
+def test_the_fixture_workspace_ignores_what_running_the_code_writes(tmp_path):
+    """As clone() does in production: bytecode a case directory holds from an
+    earlier local run stays out of the baseline commit, and what the run
+    writes stays out of the diff the Reviewer gets. Before, the Reviewer of
+    one live run flagged the .pyc files in its diff."""
+    import subprocess
+
+    from workers.tasks import _capture_diff
+
+    case_dir = tmp_path / "case"
+    (case_dir / "repo" / "__pycache__").mkdir(parents=True)
+    (case_dir / "repo" / "mod.py").write_text("X = 1\n")
+    (case_dir / "repo" / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"stale")
+    (case_dir / "case.json").write_text(json.dumps({"issue": "x"}))
+
+    ws = harness._init_workspace(EvalCase.load(case_dir), tmp_path / "work")
+    tracked = subprocess.run(["git", "-C", str(ws), "ls-files"], capture_output=True,
+                             text=True, check=True).stdout.split()
+    assert tracked == ["mod.py"]
+
+    (ws / "mod.py").write_text("X = 2\n")
+    (ws / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"rewritten by the run")
+    (ws / ".coverage").write_text("written by the run\n")
+    diff = _capture_diff(ws)
+    assert "+X = 2" in diff
+    assert ".pyc" not in diff and ".coverage" not in diff
+
+
 def _live_with(marker: str) -> list[int]:
     """Live processes whose command line contains `marker` (a zombie's is empty)."""
     pids = []

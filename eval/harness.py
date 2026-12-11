@@ -202,6 +202,10 @@ def _init_workspace(case: EvalCase, tmp: Path) -> Path:
     subprocess.run(["git", "init", "-q", str(ws)], capture_output=True, timeout=60)
     _git(ws, "config", "user.name", "eval-harness")
     _git(ws, "config", "user.email", "eval@localhost")
+    # As clone() does: the bytecode and test caches the run writes are
+    # ignored, so they reach neither the baseline nor the Reviewer's diff.
+    from agent.github import ignore_run_artifacts
+    ignore_run_artifacts(ws)
     _git(ws, "add", "-A")
     _git(ws, "commit", "-q", "-m", "fixture baseline")
     return ws

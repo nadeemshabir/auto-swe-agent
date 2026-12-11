@@ -3,7 +3,8 @@ tests/test_github_rerun.py
 Re-running an issue whose agent branch already exists, and keeping the GitHub
 token off git's command line and out of error text (agent/github.py). Also
 what the git helpers hand back: output that is not UTF-8, and what staging
-does with a repository planted in the workspace.
+does with a repository planted in the workspace and with the files running
+the code writes.
 
 Offline, against real git. A local bare repository stands in for GitHub, at
 the file:// URL _remote_url is pointed to. (These tests used to keep the real
@@ -21,6 +22,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -673,3 +675,73 @@ def test_a_recorded_gitlink_stays_and_nothing_inside_it_is_staged(isolated_git, 
     assert "lib/a.txt" not in diff and "+x = 2" in diff
     assert staged == committed == ["app.py"]
     assert _sh("-C", str(ws), "ls-tree", "HEAD", "lib") == f"160000 commit {sha}\tlib"
+
+
+# ── files that running the code writes ──────────────────────────────────────
+
+def _run_the_code(ws: Path) -> None:
+    """What a test run leaves in a repository whose .gitignore lists none of
+    it: bytecode from importing the code, and the caches of pytest,
+    Hypothesis and coverage."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
+    _run([sys.executable, "-c", "import app"], cwd=ws, env=env, check=True,
+         capture_output=True)
+    assert (ws / "__pycache__").is_dir()
+    for rel in (".pytest_cache/v/cache/lastfailed", ".hypothesis/examples/a1/b2",
+                ".coverage", ".coverage.host.1234.567", "legacy.pyc"):
+        (ws / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ws / rel).write_text("written by the run\n")
+
+
+def test_a_run_that_changed_nothing_has_nothing_to_commit(remote, tmp_path):
+    """Importing the code was enough to make the tree read as changed, and
+    commit_all then committed the bytecode: a run whose Coder changed
+    nothing opened a PR that held only that."""
+    ws = gh.clone(REPO, tmp_path / "ws", token=TOKEN)
+    gh.create_branch(ws, BRANCH)
+    _run_the_code(ws)
+
+    assert not gh.has_uncommitted_changes(ws)
+    assert gh.commit_all(ws, "fix") is False
+    assert not (ws / ".gitignore").exists()            # the repo's files are untouched
+
+
+def test_the_reviewer_and_the_commit_get_only_the_fix(remote, tmp_path):
+    ws = gh.clone(REPO, tmp_path / "ws", token=TOKEN)
+    gh.create_branch(ws, BRANCH)
+    (ws / "app.py").write_text("x = 2\n")
+    _run_the_code(ws)
+
+    diff, staged, committed = _staged_then_committed(ws)
+
+    assert staged == committed == ["app.py"]
+    assert "+x = 2" in diff and "written by the run" not in diff and ".pyc" not in diff
+
+
+def test_a_tracked_file_the_patterns_match_is_still_committed(remote, tmp_path):
+    """Only untracked files are ignored: a file the repository already
+    tracks is staged when it changes, as before."""
+    ws = gh.clone(REPO, tmp_path / "ws", token=TOKEN)
+    gh.create_branch(ws, BRANCH)
+    (ws / "vendored.pyc").write_bytes(b"old")
+    _sh("-C", str(ws), "add", "-f", "vendored.pyc")
+    _sh("-C", str(ws), "commit", "-qm", "track a pyc")
+    (ws / "vendored.pyc").write_bytes(b"new")
+
+    assert gh.has_uncommitted_changes(ws)
+    _, staged, committed = _staged_then_committed(ws)
+    assert staged == committed == ["vendored.pyc"]
+
+
+def test_ignore_run_artifacts_keeps_what_the_exclude_list_held(isolated_git, tmp_path):
+    ws = _repo_with_a_change(tmp_path)
+    exclude = ws / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text("local-notes.txt")                # no final newline
+
+    gh.ignore_run_artifacts(ws)
+
+    lines = exclude.read_text().splitlines()
+    assert lines[0] == "local-notes.txt"
+    assert set(gh.RUN_ARTIFACT_PATTERNS) <= set(lines)

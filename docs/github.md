@@ -354,6 +354,7 @@ def clone(repo, dest, *, token=None, base=None, depth=1) -> Path:
                           text=True, errors="replace", env=_git_env(env), ...)
     ...
     configure_identity(dest)
+    ignore_run_artifacts(dest)
     return dest
 ```
 
@@ -373,7 +374,7 @@ What follows from this:
 - **An invalid or expired token fails at the clone** when `clone` is called with it, public repositories included, because the header goes on every request, with "(GitHub likely rejected the token: check that it is valid and not expired)" added to git's "terminal prompts disabled" error. In `run_issue` the REST issue fetch comes first and already fails with `401` ("Bad credentials"), so such a run ends as `github_error` before the clone; there the clone's hint shows only when git rejects a token the REST API accepted.
 - **A clone timeout** (600 s) or a missing git binary raises `GitHubError`, so the run ends as `github_error`.
 
-`_remote_url(repo)` returns `https://github.com/<repo>.git`, or the host that `GITHUB_API_URL` names for GitHub Enterprise. `depth=1` shallow-clones by default for speed; pass `0` for full history. `configure_identity` is called so commits work without any global identity.
+`_remote_url(repo)` returns `https://github.com/<repo>.git`, or the host that `GITHUB_API_URL` names for GitHub Enterprise. `depth=1` shallow-clones by default for speed; pass `0` for full history. `configure_identity` is called so commits work without any global identity, and `ignore_run_artifacts` so the files running the code writes stay out of the PR (below).
 
 ### `current_branch` — the unborn-branch gotcha
 
@@ -471,6 +472,12 @@ def push(workspace, branch, *, repo, token=None, force=True):
 
 Sets `user.name` / `user.email` in the clone's own `.git/config` (from `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`, defaulting to `auto-swe-agent` / `auto-swe-agent@users.noreply.github.com`). Host-side git reads no global or system config, so without it `git commit` would fail; the agent's commits use this identity, unless `GIT_AUTHOR_*` or `GIT_COMMITTER_*` variables in the worker's environment override it, as git lets them. The worker image's system-wide identity (`/etc/gitconfig`) serves only other git processes in the container: repository tests that commit when they run in the worker, and operator shells.
 
+### `ignore_run_artifacts` — what running the code writes stays out of the PR
+
+Running a repository's code leaves files behind: Python's bytecode (`__pycache__/`, `*.pyc`) and the caches of a test run (`.pytest_cache/`, `.hypothesis/`, `.coverage`). A fix never adds them, but `git add -A` stages every untracked file the repository's `.gitignore` does not cover, and host-side git reads no user-level ignore file (`core.excludesFile=/dev/null`). In a repository whose `.gitignore` did not list them, they were in the Reviewer's diff and in the agent's commit. A run whose Coder changed nothing still found the tree dirty, and opened a PR that held only bytecode instead of ending as `no_changes`.
+
+`clone` therefore appends `RUN_ARTIFACT_PATTERNS` to the clone's own `.git/info/exclude`. That changes none of the repository's files, and host-side git still reads it. It applies to untracked files only, so a file the repository already tracks is staged as usual when it changes. The sandbox masks `.git`, so code it runs cannot edit the list. The eval harness applies the same list to its fixture workspaces before the baseline commit.
+
 ---
 
 ## 6. The glue
@@ -564,7 +571,7 @@ Running the module with no arguments runs `_selftest()` — 39 checks, **no toke
 - **Git auth through the environment** — `git config --get-urlmatch` must read the credential header from `_auth_env`'s environment for the repository's URL and for no other, and the environment must forbid prompting.
 - **A re-run push** — two runs against a local bare repository standing in for GitHub, each cloning afresh, so the second must replace the first's branch under the explicit lease; both must ignore a `pushInsteadOf` planted in the workspace's config.
 
-Because the fake transport returns canned `_RawResponse`s and `sleep`/`now` are stubbed, all of this runs in about a second, offline. The pytest suites go further, still offline: `tests/test_github_rerun.py` (re-runs, header-only auth against a loopback `git http-backend` server, redaction, output that is not UTF-8, what staging does with planted repositories), `tests/test_git_token_isolation.py` (the private push repository, and the transport limit on every command that carries the token) and `tests/test_exec_boundary.py` (hooks, filters, `ext::` remotes, system and global config, and the environment git children get).
+Because the fake transport returns canned `_RawResponse`s and `sleep`/`now` are stubbed, all of this runs in about a second, offline. The pytest suites go further, still offline: `tests/test_github_rerun.py` (re-runs, header-only auth against a loopback `git http-backend` server, redaction, output that is not UTF-8, what staging does with planted repositories and with the files running the code writes), `tests/test_git_token_isolation.py` (the private push repository, and the transport limit on every command that carries the token) and `tests/test_exec_boundary.py` (hooks, filters, `ext::` remotes, system and global config, and the environment git children get).
 
 ### Three real bugs the self-test caught (worth remembering)
 

@@ -95,6 +95,7 @@ __all__ = [
     "clone",
     "create_branch",
     "configure_identity",
+    "ignore_run_artifacts",
     "has_uncommitted_changes",
     "stage_all",
     "commit_all",
@@ -785,14 +786,47 @@ def configure_identity(workspace: str | Path, *, name: str | None = None,
     _git(workspace, "config", "user.email", email)
 
 
+# What running a repository's code leaves in it: Python's bytecode and the
+# caches of a test run. A fix never adds these, but `git add -A` stages every
+# untracked file the repository's .gitignore does not cover. In a repository
+# whose .gitignore does not list them, they reached the diff the Reviewer
+# reads and the agent's commit, and a run that changed nothing opened a PR
+# holding only bytecode.
+RUN_ARTIFACT_PATTERNS = (
+    "__pycache__/",
+    "*.py[co]",
+    ".pytest_cache/",
+    ".hypothesis/",
+    ".coverage",
+    ".coverage.*",
+)
+
+
+def ignore_run_artifacts(workspace: str | Path) -> None:
+    """Make git ignore RUN_ARTIFACT_PATTERNS in this repository by appending
+    them to its .git/info/exclude. None of the repository's own files
+    change, and the hardened _git still reads the file: it switches off only
+    the user-level ignore file. Ignoring applies to untracked files only, so
+    a file the repository already tracks is still staged when it changes.
+    The sandbox masks .git, so code it runs cannot edit the list. clone()
+    calls this, and so does the eval harness for its fixture workspaces."""
+    rel = _git(workspace, "rev-parse", "--git-path", "info/exclude").stdout.strip()
+    path = Path(workspace, rel)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write("\n# auto-swe-agent: files that running the code writes\n")
+        f.write("".join(f"{p}\n" for p in RUN_ARTIFACT_PATTERNS))
+
+
 def clone(repo: str, dest: str | Path, *, token: str | None = None,
           base: str | None = None, depth: int = 1) -> Path:
     """Clone `repo` into `dest` and return the path. The token (so private
     repos work) reaches git through its environment (see _auth_env), never the
     URL, so it is neither on the command line nor in `.git/config`: origin is
     the plain https URL, and git may use only that URL's transport. Sets a
-    local committer identity. `base` checks out a specific branch; `depth`
-    shallow-clones (pass 0 for a full clone)."""
+    local committer identity and makes git ignore the files running the code
+    writes (ignore_run_artifacts). `base` checks out a specific branch;
+    `depth` shallow-clones (pass 0 for a full clone)."""
     _validate_repo(repo)
     token = token or os.getenv("GITHUB_TOKEN") or None
     dest = Path(dest)
@@ -823,6 +857,7 @@ def clone(repo: str, dest: str | Path, *, token: str | None = None,
         raise _git_error("git clone", proc, token)
 
     configure_identity(dest)
+    ignore_run_artifacts(dest)
     return dest
 
 
