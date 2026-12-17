@@ -700,12 +700,15 @@ class TestReviewStage:
 
 class TestCoderTask:
     def expected(self, case, plan):
-        """run_issue's Coder task: run_with_plan(task, plan, repo_map=...)."""
+        """run_issue's Coder task: run_with_plan(task, plan, repo_map=...,
+        known_locations=...)."""
         repo_map = repomap_mod.build_repo_map(
             case.repo_dir, mention_text=case.issue,
             token_budget=int(os.getenv("REPO_MAP_TOKENS", "1500")))
-        assert repo_map
-        return ReActAgent._build_planned_task(case.issue, plan, repo_map=repo_map)
+        known = localize_mod.extract_locations(case.issue, case.repo_dir)
+        assert repo_map and known   # the issue names `paginate()`
+        return ReActAgent._build_planned_task(case.issue, plan, repo_map=repo_map,
+                                              known_locations=known)
 
     def test_no_planner_arm_gets_the_empty_plan_task_with_the_map(self, offbyone):
         coder = ScriptedProvider([done()])

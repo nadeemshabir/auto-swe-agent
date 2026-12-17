@@ -66,7 +66,7 @@ sequenceDiagram
     Broker->>DB: Persist Planner Step
     Broker->>GHRest: client.comment_on_issue() [Plan comment]
 
-    Broker->>Coder: ReActAgent.run_with_plan(task, plan, repo_map)
+    Broker->>Coder: ReActAgent.run_with_plan(task, plan, repo_map, known_locations)
     loop ReAct Tool Execution Loop
         alt Tool == run_tests (sandbox on)
             Coder->>Sandbox: sandbox.run_tests(target), unpaused for the command only
