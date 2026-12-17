@@ -548,7 +548,8 @@ def run_case(
                                    on_model_switch=record_switch,
                                    retrieval=use_retrieval)
                 coder_result = agent.run_with_plan(case.issue, plan,
-                                                   repo_map=repo_map)
+                                                   repo_map=repo_map,
+                                                   known_locations=known_locations)
                 agent_status = coder_result.status
             except (ProviderError, ValueError) as e:
                 log.error("[%s] coder setup/run failed: %s", case.name, e)

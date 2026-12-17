@@ -1077,7 +1077,8 @@ def run_issue(
                 on_model_switch=_announce_model_switch,
             )
             agent_result: RunResult = agent.run_with_plan(
-                issue.to_task(), plan, repo_map=repo_map)
+                issue.to_task(), plan, repo_map=repo_map,
+                known_locations=known_locations)
         except (ProviderError, ValueError) as e:
             result["status"] = "provider_error"
             result["error"] = f"agent setup/run failed: {e}"

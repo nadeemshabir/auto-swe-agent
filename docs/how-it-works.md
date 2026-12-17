@@ -221,7 +221,7 @@ opened, so a file swapped for a symlink in the meantime is not followed
 
 | Tool | What it does |
 |---|---|
-| `retrieve_context` | Semantic search over the index. Usually the first call. |
+| `retrieve_context` | Semantic search over the index. The Coder is told to use it last, for code it can describe but not name: known locations, the plan's files, the repo map and `search_code` come first. |
 | `search_code` | Regular-expression search over every file in the workspace, like grep, skipping junk folders. For exact identifiers, error messages from a traceback, config constants, and non-Python files. |
 | `read_file` | Exact file contents. The Coder is told to read a file before editing it. |
 | `edit_file` | Replace a unique string in a file, or create a new file. The file is then re-indexed, so semantic search sees the change. |

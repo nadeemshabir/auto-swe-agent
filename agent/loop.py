@@ -207,11 +207,22 @@ You are an autonomous software engineer working inside a single repository.
 Goal: resolve the user's task by understanding the code, making the smallest
 correct change, and verifying it with tests.
 
+Finding code: use the most exact signal you have first, in this order.
+1. KNOWN LOCATIONS, when the task has them: file:line positions taken from
+   the issue's traceback and the names it quotes. Read those lines first.
+2. The plan's files_to_touch and the REPOSITORY MAP: files ranked by how the
+   code references each other, starting from what the issue mentions.
+3. search_code for any exact name: identifiers, error messages, config keys.
+4. retrieve_context: semantic search, for when you know what the code does
+   but not what it is called. Its hits are similar text, not proof of
+   relevance: confirm them with read_file.
+
 Tools:
-- retrieve_context: semantic search to locate relevant code. Start here.
 - search_code: exact/regex text search (grep). Use it for identifiers quoted
   in the issue or a stack trace, config constants, and non-Python files.
-- read_file: read a file's exact contents before editing it.
+- read_file: read a file's exact contents before editing it. A long file
+  comes back in parts; pass start_line to go straight to a line search_code
+  found.
 - edit_file: make a precise change (exact-string replacement, or create a new
   file by passing an empty old_string).
 - run_tests: run the test suite (or a subset) to verify your change.
@@ -244,9 +255,14 @@ Working rules:
 """
 
 # The prompt for a Coder built with retrieval=False (the eval harness's
-# --no-retrieval arm): the same text without the line that tells the model to
-# start with a tool it does not have.
-_RETRIEVE_CONTEXT_LINE = "- retrieve_context: semantic search to locate relevant code. Start here.\n"
+# --no-retrieval arm): the same text without the step that points the model at
+# a tool it does not have.
+_RETRIEVE_CONTEXT_LINE = """\
+4. retrieve_context: semantic search, for when you know what the code does
+   but not what it is called. Its hits are similar text, not proof of
+   relevance: confirm them with read_file.
+"""
+assert _RETRIEVE_CONTEXT_LINE in DEFAULT_SYSTEM   # else the no-retrieval prompt keeps it
 NO_RETRIEVAL_SYSTEM = DEFAULT_SYSTEM.replace(_RETRIEVE_CONTEXT_LINE, "")
 
 
@@ -867,8 +883,10 @@ def default_tools(workspace: Path, sandbox=None,
         "retrieve_context": (
             ToolSpec(
                 "retrieve_context",
-                "Semantic search over the repository. Returns the most relevant "
-                "code chunks for a natural-language query. Use this first to locate code.",
+                "Semantic search over the repository. Returns the code chunks "
+                "most similar to a natural-language query. Use it when you know "
+                "what the code does but not what it is called; for a known "
+                "file, line or name, read_file and search_code are exact.",
                 {
                     "type": "object",
                     "properties": {
@@ -1373,7 +1391,8 @@ class ReActAgent:
 
     # ── multi-agent: plan-aware run ───────────────────────────────────────────
 
-    def run_with_plan(self, task: str, plan, repo_map: str = "") -> RunResult:
+    def run_with_plan(self, task: str, plan, repo_map: str = "",
+                      known_locations: str = "") -> RunResult:
         """Run the Coder agent with a structured Planner output as context.
 
         The plan is injected into the task string as structured context so the
@@ -1391,18 +1410,24 @@ class ReActAgent:
             so the Coder starts with the repo's layout instead of discovering
             it one list_dir at a time — and still has it when names are
             unhelpful and retrieve_context misleads.
+        known_locations : str, optional
+            The KNOWN LOCATIONS block (agent.localize.extract_locations), the
+            same one the Planner saw. Placed before the map: the system prompt
+            tells the Coder to check exact locations first, so it needs them.
 
         Returns
         -------
         RunResult
             Same as run() — status, final_text, steps, budget.
         """
-        enhanced = self._build_planned_task(task, plan, repo_map=repo_map)
+        enhanced = self._build_planned_task(task, plan, repo_map=repo_map,
+                                            known_locations=known_locations)
         self._files_to_touch = getattr(plan, 'files_to_touch', None)
         return self.run(enhanced)
 
     @staticmethod
-    def _build_planned_task(task: str, plan, repo_map: str = "") -> str:
+    def _build_planned_task(task: str, plan, repo_map: str = "",
+                            known_locations: str = "") -> str:
         """Prepend the Planner's structured context to the raw task string.
 
         The resulting prompt tells the Coder what to fix, which files to touch,
@@ -1448,6 +1473,11 @@ class ReActAgent:
         parts.extend([
             f"Risk notes: {getattr(plan, 'risk_notes', '')}",
         ])
+
+        # Exact locations before the ranked map: the order the system prompt
+        # tells the Coder to trust them in. The block carries its own header.
+        if known_locations:
+            parts.extend(["", known_locations])
 
         if repo_map:
             parts.extend([

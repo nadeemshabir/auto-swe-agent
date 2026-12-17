@@ -350,3 +350,44 @@ class TestObfuscatedCase:
         assert seen[0]["known_locations"] == ""
         assert seen[0]["repo_map"].startswith("zq_core.py:")
         assert "def zq1(aa, bb)" in seen[0]["repo_map"]
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# The Coder follows the same trust order as the Planner
+# ═════════════════════════════════════════════════════════════════════════════
+
+class TestCoderTrustOrder:
+    """The Planner's context is ordered exact → structural → semantic; the
+    Coder used to be told to start with semantic search, and never saw the
+    exact locations at all."""
+
+    def test_system_prompt_ranks_semantic_search_last(self):
+        from agent.loop import DEFAULT_SYSTEM
+        guide = DEFAULT_SYSTEM[:DEFAULT_SYSTEM.index("Tools:")]
+        order = ["KNOWN LOCATIONS", "REPOSITORY MAP", "search_code", "retrieve_context"]
+        positions = [guide.index(word) for word in order]
+        assert positions == sorted(positions)
+        assert "Start here" not in DEFAULT_SYSTEM
+
+    def test_no_retrieval_prompt_drops_only_the_semantic_step(self):
+        from agent.loop import DEFAULT_SYSTEM, NO_RETRIEVAL_SYSTEM
+        assert "retrieve_context" not in NO_RETRIEVAL_SYSTEM
+        assert "3. search_code" in NO_RETRIEVAL_SYSTEM
+        assert len(DEFAULT_SYSTEM) - len(NO_RETRIEVAL_SYSTEM) < 250
+
+    def test_known_locations_come_before_the_map(self):
+        from agent.loop import ReActAgent
+        from agent.schemas import PlannerOutput
+        known = "=== KNOWN LOCATIONS (exact) ===\n- core.py:12 — defines `zb_split`"
+        task = ReActAgent._build_planned_task(
+            "fix", PlannerOutput(plan_steps=["s"]),
+            repo_map="core.py:\n  def zb_split(aa, bb)", known_locations=known)
+        assert task.count(known) == 1
+        assert (task.index("REPAIR PLAN") < task.index("KNOWN LOCATIONS")
+                < task.index("REPOSITORY MAP") < task.index("ORIGINAL ISSUE"))
+
+    def test_no_locations_no_block(self):
+        from agent.loop import ReActAgent
+        from agent.schemas import PlannerOutput
+        task = ReActAgent._build_planned_task("fix", PlannerOutput(plan_steps=["s"]))
+        assert "KNOWN LOCATIONS" not in task

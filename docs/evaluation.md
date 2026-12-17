@@ -86,7 +86,7 @@ stage, with its helpers and settings (`VERIFY_TESTS`, `MAX_REVIEW_ROUNDS`,
    own suite once as the baseline (`run_test_suite`).
 4. Runs the Planner on the issue, the known locations and the map (without
    semantic search when nothing was indexed), then the Coder through
-   `run_with_plan`, whose task carries the plan and the map.
+   `run_with_plan`, whose task carries the plan, the known locations and the map.
 5. Reviews a Coder run only if it completed, in production's loop: each round
    runs the verification (`_run_verification`, judged against the baseline),
    then stages and diffs the workspace (`_capture_diff`, so the diff holds
