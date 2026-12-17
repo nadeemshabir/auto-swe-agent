@@ -69,6 +69,7 @@ log = logging.getLogger("agent.loop")
 MAX_READ_BYTES        = 200_000   # cap a single read_file
 MAX_WHOLE_FILE_BYTES  = 2_000_000 # cap a file search_code or edit_file reads whole
 MAX_TOOL_RESULT_CHARS = 16_000    # cap any tool result before it hits context
+READ_WINDOW_CHARS     = MAX_TOOL_RESULT_CHARS - 400   # file text per read_file part; room for its note
 RUN_TESTS_TIMEOUT     = 300       # seconds
 RETRIEVE_TOKEN_BUDGET = 4_000     # context packed per retrieve_context call
 MAX_SEARCH_RESULTS    = 100       # cap search_code hits before truncation
@@ -276,6 +277,19 @@ class Budget:
             return "usd_budget"
         return None
 
+    def describe(self, reason: str) -> str:
+        """One line saying which cap stopped the run, for the issue comment.
+        A budget stop otherwise reached the issue as "Reason: unknown"."""
+        tokens = self.total.input_tokens + self.total.output_tokens
+        if reason == "max_steps":
+            return f"step limit reached: {self.steps} of {self.max_steps} model calls used (MAX_STEPS)."
+        if reason == "token_budget":
+            return (f"token budget used up: {tokens:,} of {self.max_total_tokens:,} "
+                    f"tokens after {self.steps} model calls (MAX_TOTAL_TOKENS).")
+        if reason == "usd_budget":
+            return f"cost budget used up: ${self.spent_usd:.4f} of ${self.max_usd:.2f} (MAX_USD)."
+        return reason
+
     def record(self, usage: Usage, cost: float) -> None:
         self.steps += 1
         self.total = self.total + usage
@@ -463,6 +477,71 @@ def _clip(text: str, limit: int) -> str:
         return text
     return text[:limit] + f"\n... [truncated to first {limit} chars]"
 
+def _as_line_no(value, name: str) -> int | None:
+    """A model-supplied line number: None when absent, else an int >= 1."""
+    if value is None or value == "":
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ToolError(f"{name} must be a whole number, got {value!r}")
+    return max(n, 1)
+
+
+def _window_lines(text: str, start, end, *, path, byte_capped: bool = False) -> str:
+    """The part of a file read_file returns: lines start..end, cut on a line
+    boundary so the whole result fits under MAX_TOOL_RESULT_CHARS.
+
+    Why: _dispatch clips every tool result to its first MAX_TOOL_RESULT_CHARS
+    chars. A file longer than that used to come back as its head, every time,
+    with nothing telling the model how to see the rest: a Coder looking for a
+    class at line 806 of an 850-line file re-read the file nine times and
+    spent its whole token budget without making one edit. A
+    file that fits is returned unchanged, byte for byte; one that does not
+    ends with a note naming the lines shown and the start_line for the next
+    part. Lines are never numbered: edit_file needs the text exact."""
+    start = _as_line_no(start, "start_line")
+    end = _as_line_no(end, "end_line")
+    lines = text.splitlines(keepends=True)
+    total = len(lines)
+    first = start or 1
+    if total == 0:
+        return text
+    if first > total:
+        raise ToolError(f"start_line {first} is past the end of {path} ({total} lines)")
+    last_wanted = min(end, total) if end is not None else total
+    if last_wanted < first:
+        raise ToolError(f"end_line {end} is before start_line {first}")
+
+    if first == 1 and last_wanted == total and len(text) <= READ_WINDOW_CHARS:
+        if byte_capped:
+            text += f"\n... [file truncated at {MAX_READ_BYTES} bytes]"
+        return text
+
+    out, used, last = [], 0, first - 1
+    for i in range(first - 1, last_wanted):
+        line = lines[i]
+        if used + len(line) > READ_WINDOW_CHARS:
+            if not out:   # one line longer than the window: show its start
+                out.append(_clip(line, READ_WINDOW_CHARS) + "\n")
+                last = i + 1
+            break
+        out.append(line)
+        used += len(line)
+        last = i + 1
+
+    body = "".join(out)
+    if not body.endswith("\n"):
+        body += "\n"
+    note = f"... [showing lines {first}-{last} of {total} in {path}"
+    if last < last_wanted:
+        note += f"; call read_file with start_line={last + 1} for the next part"
+    note += "]"
+    if byte_capped and last == total:
+        note += f"\n... [file truncated at {MAX_READ_BYTES} bytes]"
+    return body + note
+
+
 def _decode_text(data: bytes) -> str:
     """Decode as UTF-8 with newlines normalized to LF. The tools read and
     write bytes, never text mode, so the OS never rewrites line endings — the
@@ -545,9 +624,8 @@ def default_tools(workspace: Path, sandbox=None,
             raise ToolError(f"could not read {args.get('path')}: {e}")
         truncated = len(data) > MAX_READ_BYTES
         text = _decode_text(data[:MAX_READ_BYTES])
-        if truncated:
-            text += f"\n... [file truncated at {MAX_READ_BYTES} bytes]"
-        return text
+        return _window_lines(text, args.get("start_line"), args.get("end_line"),
+                             path=args.get("path"), byte_capped=truncated)
 
     #edit file tool - it edits the file and returns the content of the file
     # it takes path, old_string and new_string as arguments
@@ -805,11 +883,19 @@ def default_tools(workspace: Path, sandbox=None,
         "read_file": (
             ToolSpec(
                 "read_file",
-                "Read a file's exact contents. Always read before editing.",
+                "Read a file's exact contents. Always read before editing. "
+                "A long file comes back in parts: the result then ends with a "
+                "note giving the line range shown and the start_line to pass "
+                "for the next part. To see a definition that search_code "
+                "found at line N, pass start_line a little before N.",
                 {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "Repo-relative path."},
+                        "start_line": {"type": "integer",
+                                       "description": "First line to return, counted from 1. Default 1."},
+                        "end_line": {"type": "integer",
+                                     "description": "Last line to return (inclusive). Default: as many as fit."},
                     },
                     "required": ["path"],
                 },
@@ -1198,7 +1284,8 @@ class ReActAgent:
             reason = self.budget.exhausted()
             if reason:
                 log.warning("budget exhausted: %s", reason)
-                return RunResult(reason, final_text, steps, self.budget)
+                return RunResult(reason, final_text or self.budget.describe(reason),
+                                 steps, self.budget)
 
             try:
                 resp = self.provider.complete(
